@@ -65,6 +65,14 @@ func TestSetupReusesSecretAndRestrictsEnrollment(t *testing.T) {
 	if err != nil || !found || saved.Secret != first.Secret || saved.ClientID != first.ID {
 		t.Fatal("Client secret not persisted", err)
 	}
+	if err := Setup(t.Context(), data, "https://auth.example.test", "http://192.0.2.10:9012", socket, saved.SocketPath); err != nil {
+		t.Fatal(err)
+	}
+	moved := <-requests
+	if moved.ID != first.ID || moved.Secret != first.Secret || len(moved.Redirects) != 1 || moved.Redirects[0] != "http://192.0.2.10:9012/auth/nox/callback" {
+		t.Fatal("setup failed to move the existing callback to the requested web port")
+	}
+	saved.Origin = "http://192.0.2.10:9012"
 	if err := Setup(context.Background(), data, "https://other.example.test", "http://192.0.2.10:8095", socket, saved.SocketPath); err == nil {
 		t.Fatal("Issuer changed silently")
 	}

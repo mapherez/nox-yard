@@ -113,26 +113,40 @@ export function NewProjectDrawer({
   const [mode, setMode] = useState<ManagedRequest["mode"]>("new");
   const [adoptionDir, setAdoptionDir] = useState("");
   const [adoptionDirty, setAdoptionDirty] = useState(false);
-  const [preview, setPreview] = useState<ManagedPreview | null>(null);
+  const [review, setReview] = useState<{ preview: ManagedPreview; request: ManagedRequest } | null>(
+    null,
+  );
+  const preview = review?.preview;
+  const generation = useRef(0);
   const [job, setJob] = useState<ManagedJob | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (open && !drawer.current?.open) drawer.current?.showModal();
-    if (!open && drawer.current?.open) drawer.current.close();
+    if (!open) {
+      if (drawer.current?.open) drawer.current.close();
+      generation.current++;
+      setBusy(false);
+      setShowValues(false);
+      setReview(null);
+    }
   }, [open]);
   useEffect(() => {
-    if (preview && !modal.current?.open) modal.current?.showModal();
-    if (!preview && modal.current?.open) modal.current.close();
-  }, [preview]);
+    if (open && drawer.current?.open && preview && !modal.current?.open) modal.current?.showModal();
+    if ((!open || !preview) && modal.current?.open) modal.current.close();
+  }, [open, preview]);
   useEffect(() => {
     if (job?.status !== "running") return;
     let live = true;
+    let pending = false;
     const timer = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
       void getManagedJob(job.id)
         .then((next) => {
           if (live) {
+            setError("");
             setJob(next);
             if (next.status !== "running") onChanged();
           }
@@ -140,6 +154,9 @@ export function NewProjectDrawer({
         .catch((cause: unknown) => {
           if (live)
             setError(cause instanceof Error ? cause.message : "Unable to read operation status.");
+        })
+        .finally(() => {
+          pending = false;
         });
     }, 1500);
     return () => {
@@ -150,6 +167,8 @@ export function NewProjectDrawer({
 
   async function readSource(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || job?.status === "running") return;
+    const version = ++generation.current;
     setBusy(true);
     setError("");
     setSource(null);
@@ -169,7 +188,9 @@ export function NewProjectDrawer({
         };
       }
       const loaded = await loadManagedSource(next, csrfToken);
-      setSource(loaded);
+      if (version !== generation.current || !drawer.current?.open) return;
+      setSource({ ...loaded, variables: loaded.variables ?? [], envFiles: loaded.envFiles ?? [] });
+      setProfiles("");
       setInput(next);
       setName(loaded.suggestedName || "");
       setVariables({});
@@ -181,15 +202,20 @@ export function NewProjectDrawer({
       setAdoptionDir("");
       setAdoptionDirty(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to read source.");
+      if (version === generation.current)
+        setError(cause instanceof Error ? cause.message : "Unable to read source.");
     } finally {
-      setBusy(false);
+      if (version === generation.current) setBusy(false);
     }
   }
 
   function providedEnvFiles(): Record<string, string> {
     const result: Record<string, string> = { ...additionalFiles };
     for (const file of source?.envFiles || []) {
+      if (Object.hasOwn(result, file.path) && (envUploads[file.path] || envRows[file.path]?.length))
+        throw Error(
+          `The dependency ${file.path} was supplied twice. Remove one copy before validation.`,
+        );
       if (envUploads[file.path]) {
         result[file.path] = envUploads[file.path].content;
         continue;
@@ -227,82 +253,81 @@ export function NewProjectDrawer({
   }
 
   async function uploadEnv(path: string, file: File | null) {
-    if (!file) return;
+    if (!file || busy) return;
+    const version = generation.current;
+    setBusy(true);
     setError("");
     try {
       if (file.size > 1024 * 1024) throw new Error("Environment file exceeds 1 MiB.");
       const content = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+      if (version !== generation.current) return;
       setEnvUploads((current) => ({ ...current, [path]: { filename: file.name, content } }));
       setEnvRows((current) => ({ ...current, [path]: [] }));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to read environment file.");
+      if (version === generation.current)
+        setError(cause instanceof Error ? cause.message : "Unable to read environment file.");
+    } finally {
+      if (version === generation.current) setBusy(false);
     }
   }
 
-  async function validate(nextMode: ManagedRequest["mode"] = mode) {
-    if (!input) return;
+  async function validate(nextMode: ManagedRequest["mode"] = mode, keepUnreferenced = false) {
+    if (!input || busy || job?.status === "running") return;
+    const version = ++generation.current;
     if (!modal.current?.open && document.activeElement instanceof HTMLElement)
       previewInvoker.current = document.activeElement;
     setBusy(true);
     setError("");
     setMode(nextMode);
     try {
-      const next = await previewManaged(
-        {
-          name: name.trim(),
-          source: input,
-          profiles: profiles.trim()
-            ? profiles
-                .split(",")
-                .map((value) => value.trim())
-                .filter(Boolean)
-            : undefined,
-          variables: providedVariables(),
-          envFiles: providedEnvFiles(),
-          mode: nextMode,
-          ...(nextMode === "adopt" && adoptionDir.trim() ? { projectDir: adoptionDir.trim() } : {}),
-        },
-        csrfToken,
-      );
-      setPreview(next);
+      const request: ManagedRequest = {
+        name: name.trim(),
+        source: input,
+        profiles: profiles.trim()
+          ? profiles
+              .split(",")
+              .map((value) => value.trim())
+              .filter(Boolean)
+          : undefined,
+        variables: providedVariables(),
+        envFiles: providedEnvFiles(),
+        mode: nextMode,
+        ...(nextMode === "sync" && keepUnreferenced ? { keepUnreferenced } : {}),
+        ...(nextMode === "adopt" && adoptionDir.trim() ? { projectDir: adoptionDir.trim() } : {}),
+      };
+      const next = await previewManaged(request, csrfToken);
+      if (version !== generation.current || !drawer.current?.open) return;
+      setReview({ preview: next, request });
       setAdoptionDirty(false);
       if (next.adoptionDir) setAdoptionDir(next.adoptionDir);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to validate project.");
+      if (version === generation.current)
+        setError(cause instanceof Error ? cause.message : "Unable to validate project.");
     } finally {
-      setBusy(false);
+      if (version === generation.current) setBusy(false);
     }
   }
 
   async function confirm() {
-    if (!input || !preview || preview.mode !== mode || adoptionDirty) return;
+    if (busy || error || !review || !preview?.fingerprint || preview.mode !== mode || adoptionDirty)
+      return;
     setBusy(true);
     setError("");
     try {
-      setJob(
-        await deployManaged(
-          {
-            name: name.trim(),
-            source: input,
-            profiles: profiles.trim()
-              ? profiles
-                  .split(",")
-                  .map((value) => value.trim())
-                  .filter(Boolean)
-              : undefined,
-            variables: providedVariables(),
-            envFiles: providedEnvFiles(),
-            mode,
-            fingerprint: preview.fingerprint,
-            ...(mode === "adopt" ? { projectDir: preview.projectDir } : {}),
-          },
-          csrfToken,
-        ),
+      const next = await deployManaged(
+        {
+          ...review.request,
+          fingerprint: preview.fingerprint,
+          ...(mode === "adopt" ? { projectDir: preview.projectDir } : {}),
+        },
+        csrfToken,
       );
-      setPreview(null);
+      setJob(next);
+      if (next.status !== "running") onChanged();
+      setReview(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to deploy project.");
-      setPreview(null);
+      setReview(null);
     } finally {
       setBusy(false);
     }
@@ -363,7 +388,7 @@ export function NewProjectDrawer({
                 url={url}
                 yaml={yaml}
                 file={file}
-                busy={busy}
+                busy={busy || job?.status === "running"}
                 onKind={(value) => {
                   setKind(value);
                   setSource(null);
@@ -382,13 +407,18 @@ export function NewProjectDrawer({
                   setSource(null);
                 }}
               />
-              <button className={appStyles.primaryButton} type="submit" disabled={busy}>
+              <button
+                className={appStyles.primaryButton}
+                type="submit"
+                disabled={busy || job?.status === "running"}
+              >
                 Read source
               </button>
             </form>
             {source && !job && (
               <form
                 className={styles.form}
+                inert={busy}
                 onSubmit={(event) => {
                   event.preventDefault();
                   void validate();
@@ -595,7 +625,7 @@ export function NewProjectDrawer({
         className={styles.previewDialog}
         aria-labelledby="managed-preview-title"
         onClose={() => {
-          setPreview(null);
+          setReview(null);
           if (drawer.current?.open) {
             const target = previewInvoker.current;
             if (target?.isConnected && !target.hasAttribute("disabled")) target.focus();
@@ -610,11 +640,13 @@ export function NewProjectDrawer({
           <div className={styles.previewBody}>
             <h2 id="managed-preview-title">Review {preview.name}</h2>
             <p>
-              {mode === "adopt"
-                ? "Review the original directory and configuration. Adoption saves the source without restarting the existing containers. Existing files must match; they will not be overwritten."
-                : mode === "sync"
-                  ? "Confirm these source changes to replace the existing project. Files are saved after verification. A failed replacement restores the previous version; application data writes and migrations cannot be undone. Back up application data before proceeding."
-                  : "Docker Compose validated this project. Confirm to pull its images and deploy it."}
+              {!preview.fingerprint
+                ? "Select Sync to validate this source with the existing project's saved inputs."
+                : mode === "adopt"
+                  ? "Review the original directory and configuration. Adoption saves the source without restarting the existing containers. Existing files must match; they will not be overwritten."
+                  : mode === "sync"
+                    ? "Confirm these source changes to replace the existing project. Files are saved after verification. A failed replacement restores the previous version; application data writes and migrations cannot be undone. Back up application data before proceeding."
+                    : "Docker Compose validated this project. Confirm to pull its images and deploy it."}
             </p>
             {preview.projectDir && (
               <p>
@@ -708,6 +740,17 @@ export function NewProjectDrawer({
                 </button>
               </form>
             )}
+            {preview.mode === "sync" && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={review?.request.keepUnreferenced ?? false}
+                  disabled={busy}
+                  onChange={(event) => void validate("sync", event.target.checked)}
+                />{" "}
+                Keep files no longer referenced by the source
+              </label>
+            )}
             {preview.changes.length > 0 && (
               <section>
                 <h3>Changes</h3>
@@ -718,22 +761,29 @@ export function NewProjectDrawer({
                 </ul>
               </section>
             )}
-            <section>
-              <h3>Services and images</h3>
-              {preview.services.map((service) => (
-                <div className={styles.service} key={service.name}>
-                  <strong>{service.name}</strong>
-                  <code>{service.image}</code>
-                  {service.ports.length > 0 && <p>Ports: {service.ports.join(", ")}</p>}
-                  {service.volumes.length > 0 && <p>Mounts: {service.volumes.join(", ")}</p>}
-                  {service.networks.length > 0 && <p>Networks: {service.networks.join(", ")}</p>}
-                </div>
-              ))}
-            </section>
-            <p>Volumes: {preview.volumes.join(", ") || "none"}</p>
-            <p>Networks: {preview.networks.join(", ") || "default"}</p>
-            {preview.envFiles.length > 0 && (
-              <p>Environment files: {preview.envFiles.join(", ")} (values hidden)</p>
+            {preview.fingerprint && (
+              <>
+                {" "}
+                <section>
+                  <h3>Services and images</h3>
+                  {preview.services.map((service) => (
+                    <div className={styles.service} key={service.name}>
+                      <strong>{service.name}</strong>
+                      <code>{service.image}</code>
+                      {service.ports.length > 0 && <p>Ports: {service.ports.join(", ")}</p>}
+                      {service.volumes.length > 0 && <p>Mounts: {service.volumes.join(", ")}</p>}
+                      {service.networks.length > 0 && (
+                        <p>Networks: {service.networks.join(", ")}</p>
+                      )}
+                    </div>
+                  ))}
+                </section>
+                <p>Volumes: {preview.volumes.join(", ") || "none"}</p>
+                <p>Networks: {preview.networks.join(", ") || "default"}</p>
+                {preview.envFiles.length > 0 && (
+                  <p>Environment files: {preview.envFiles.join(", ")} (values hidden)</p>
+                )}
+              </>
             )}
             {error && (
               <p className={appStyles.formError} role="alert">
@@ -741,13 +791,20 @@ export function NewProjectDrawer({
               </p>
             )}
             <div className={styles.previewActions}>
-              <button type="button" onClick={() => setPreview(null)} disabled={busy}>
+              <button type="button" onClick={() => setReview(null)} disabled={busy}>
                 Cancel
               </button>
               <button
                 type="button"
                 className={appStyles.primaryButton}
-                disabled={busy || conflict || preview.mode !== mode || adoptionDirty}
+                disabled={
+                  busy ||
+                  !!error ||
+                  !preview.fingerprint ||
+                  conflict ||
+                  preview.mode !== mode ||
+                  adoptionDirty
+                }
                 onClick={() => {
                   void confirm();
                 }}
@@ -899,6 +956,19 @@ export function AdditionalProjectFiles({
           if (!file) return;
           const version = generation.current,
             name = path.trim() || file.name;
+          if (
+            name.split("/").some((part) => !part || part === "." || part === "..") ||
+            name.includes("\\")
+          ) {
+            onError("Use a project-relative path without empty or relative segments.");
+            event.target.value = "";
+            return;
+          }
+          if (Object.hasOwn(files, name)) {
+            onError(`The dependency ${name} was already uploaded. Remove it before replacing it.`);
+            event.target.value = "";
+            return;
+          }
           if (file.size > 1024 * 1024) {
             onError("Project dependency exceeds 1 MiB.");
             return;

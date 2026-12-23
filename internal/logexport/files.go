@@ -71,10 +71,28 @@ func directory(root *os.Root, name string, create bool) (*os.Root, error) {
 	return root.OpenRoot(name)
 }
 
+var standaloneID = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+// Scope keeps the human-readable project folder and separates each target
+// underneath logs. Existing flat exports have no reliable owner.
+func Scope(projectID, project string) (string, bool) {
+	if !ValidProjectName(project) {
+		return "", false
+	}
+	if projectID == "compose:"+project {
+		return "compose", true
+	}
+	if id, ok := strings.CutPrefix(projectID, "container:"); ok && standaloneID.MatchString(id) {
+		return "container-" + id, true
+	}
+	return "", false
+}
+
 // Run is also used by the network-isolated helper mounted on the project parent.
 // os.Root confines all operations, including concurrent symlink replacement.
-func Run(base, project, mode, stamp string, createProject bool, input io.Reader) (Status, error) {
-	if !ValidProjectName(project) {
+func Run(base, project, projectID, mode, stamp string, input io.Reader) (Status, error) {
+	scope, ok := Scope(projectID, project)
+	if !ok {
 		return Status{}, fmt.Errorf("invalid project directory")
 	}
 	if mode != "read" && mode != "write" {
@@ -96,15 +114,23 @@ func Run(base, project, mode, stamp string, createProject bool, input io.Reader)
 		return Status{}, err
 	}
 	defer root.Close()
-	projectRoot, err := directory(root, project, mode == "write" && createProject)
-	if errors.Is(err, os.ErrNotExist) && createProject && mode == "read" {
+	projectRoot, err := directory(root, project, mode == "write")
+	if errors.Is(err, os.ErrNotExist) && mode == "read" {
 		return Status{Available: true}, nil
 	}
 	if err != nil {
 		return Status{}, err
 	}
 	defer projectRoot.Close()
-	logs, err := directory(projectRoot, "logs", mode == "write")
+	parent, err := directory(projectRoot, "logs", mode == "write")
+	if errors.Is(err, os.ErrNotExist) && mode == "read" {
+		return Status{Available: true}, nil
+	}
+	if err != nil {
+		return Status{}, err
+	}
+	defer parent.Close()
+	logs, err := directory(parent, scope, mode == "write")
 	if errors.Is(err, os.ErrNotExist) && mode == "read" {
 		return Status{Available: true}, nil
 	}
@@ -125,7 +151,8 @@ func Run(base, project, mode, stamp string, createProject bool, input io.Reader)
 		if err == nil {
 			err = file.Sync()
 		}
-		err = errors.Join(err, file.Close())
+		info, statErr := file.Stat()
+		err = errors.Join(err, statErr, file.Close())
 		if err != nil {
 			return Status{}, err
 		}
@@ -142,7 +169,7 @@ func Run(base, project, mode, stamp string, createProject bool, input io.Reader)
 			if err != nil {
 				return Status{}, err
 			}
-			return Status{Available: true, Filename: name}, nil
+			return Status{Available: true, Filename: name, ExportedAt: info.ModTime().UTC().Format(time.RFC3339Nano)}, nil
 		}
 		return Status{}, fmt.Errorf("too many exports in this minute")
 	}
@@ -151,16 +178,34 @@ func Run(base, project, mode, stamp string, createProject bool, input io.Reader)
 		return Status{}, err
 	}
 	result := Status{Available: true}
-	var newest time.Time
+	var newest, lastMinute time.Time
 	var lastSequence int
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
 		stamp, sequence, valid := FileTime(entry.Name(), time.UTC)
-		if valid && (stamp.After(newest) || stamp.Equal(newest) && sequence > lastSequence) {
+		if !valid {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return Status{}, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		// Local filenames repeat when daylight saving ends. Compare file
+		// instants and use the name only to break ties on coarse filesystems.
+		instant := info.ModTime().UTC()
+		laterName := stamp.After(lastMinute) || stamp.Equal(lastMinute) && sequence > lastSequence
+		if instant.After(newest) || instant.Equal(newest) && laterName {
 			result.Filename = entry.Name()
-			newest, lastSequence = stamp, sequence
+			result.ExportedAt = instant.Format(time.RFC3339Nano)
+			newest, lastMinute, lastSequence = instant, stamp, sequence
 		}
 	}
 	return result, nil

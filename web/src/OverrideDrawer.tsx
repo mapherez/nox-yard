@@ -78,13 +78,15 @@ export function OverrideDrawer({
   removePath,
   onClose,
   onSaved,
+  readOnly,
 }: {
   projectID: string;
   csrfToken: string;
   configuration: ProjectConfiguration;
   removePath?: string;
   onClose: () => void;
-  onSaved: () => Promise<unknown>;
+  onSaved: (view: ProjectConfiguration) => void;
+  readOnly: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null),
     invoker = useRef<HTMLElement | null>(null);
@@ -173,14 +175,14 @@ export function OverrideDrawer({
     if (removePath) void read();
   }, []);
   async function save() {
-    if (!preview || busy) return;
+    if (!preview || busy || readOnly) return;
     const version = ++generation.current;
     setBusy(true);
     setError("");
     try {
-      await applyProjectOverride(projectID, preview, csrfToken);
+      const view = await applyProjectOverride(projectID, preview, csrfToken);
       if (!alive.current || version !== generation.current) return;
-      await onSaved();
+      onSaved(view);
       onClose();
     } catch (cause) {
       if (alive.current)
@@ -427,7 +429,7 @@ export function OverrideDrawer({
                   <button
                     type="button"
                     className={app.primaryButton}
-                    disabled={busy}
+                    disabled={busy || readOnly}
                     onClick={() => {
                       void save();
                     }}
@@ -437,6 +439,7 @@ export function OverrideDrawer({
                 </div>
               </section>
             )}
+            {readOnly && <p role="alert">Refresh inventory before saving this override.</p>}
             {error && (
               <p className={app.formError} role="alert">
                 {error}

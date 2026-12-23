@@ -199,6 +199,11 @@ async (page) => {
   await expectOrder([...names].reverse());
   if ((await collection.getAttribute("data-layout")) !== "list")
     throw Error("View preference did not persist");
+  await sortButton.focus();
+  await page.keyboard.press("ArrowDown");
+  await page.locator('[role="menuitemradio"][aria-checked="true"]:focus').waitFor();
+  await page.keyboard.press("Enter");
+  await expectOrder([...names].reverse());
   await page.screenshot({ path: "output/playwright/dashboard-list-desktop.png" });
   await sort(false);
   await page.getByRole("button", { name: "Grid view", exact: true }).click();
@@ -315,6 +320,15 @@ async (page) => {
     "nox-yard",
     "node-exporter",
   ]);
+  await sort(false);
+
+  await page.reload();
+  await expectOrder(names);
+  await search.fill("exporter");
+  await sortButton.click();
+  await page.getByRole("menuitemradio", { name: "Manual order" }).click();
+  await expectOrder(["z-exporter", "node-exporter"]);
+  await search.fill("");
   await sort(false);
 
   // Live inventory invalidates a pending drag instead of persisting stale IDs.

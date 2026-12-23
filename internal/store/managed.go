@@ -69,6 +69,58 @@ func (s *Store) ManagedByURL(sourceURL string) ([]ManagedProject, error) {
 	return projects, rows.Err()
 }
 
+// Reserve the new name and its job together. A delayed request cannot replace
+// metadata committed by a different creation after preview.
+func (s *Store) CreateInitialJob(job Job, project ManagedProject) error {
+	if job.Domain != "managed" || (job.Operation != "new" && job.Operation != "copy") || job.ProjectName != project.Name || job.TargetID != "compose:"+project.Name {
+		return ErrJobChanged
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := insertJob(tx, job); err != nil {
+		return err
+	}
+	var exists bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM managed_projects WHERE name=?)", project.Name).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return ErrOperationConflict
+	}
+	if err := saveManagedProject(tx, project); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Only a definite failure before the worker was registered permits retrying
+// New Project. Leave uncertain launches, host files and unrelated rows alone.
+func (s *Store) FailInitialLaunch(job Job, project ManagedProject, message string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if project.EnvFilesJSON == "" {
+		project.EnvFilesJSON = "{}"
+	}
+	result, err := tx.Exec(`DELETE FROM managed_projects
+  WHERE name=? AND source_kind=? AND source_url=? AND filename=? AND yaml=? AND variables_json=? AND env_files_json=? AND project_dir=?
+  AND EXISTS (SELECT 1 FROM operation_jobs WHERE id=? AND owner=? AND project_name=managed_projects.name AND domain='managed'
+    AND operation IN ('new','copy') AND status='running' AND stage='queued' AND worker_id='' AND started_at=0)`,
+		project.Name, project.SourceKind, project.SourceURL, project.Filename, project.YAML, project.VariablesJSON, project.EnvFilesJSON, project.ProjectDir, job.ID, job.Owner)
+	if err := changed(result, err); err != nil {
+		return err
+	}
+	if err := finishJobTx(tx, job.ID, job.Owner, "failed", "failed", message+" Review the source and retry New Project.", ""); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) SaveManagedProject(project ManagedProject) error {
 	return saveManagedProject(s.db, project)
 }

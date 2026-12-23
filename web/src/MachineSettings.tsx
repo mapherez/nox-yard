@@ -21,7 +21,7 @@ export function MCPIndicator({
   compact: boolean;
   onClick: () => void;
 }) {
-  const operational = status?.operational === true;
+  const operational = status?.settings.mcpEnabled === true && status.operational;
   const label = !status?.settings
     ? "MCP status unavailable"
     : !status.settings.mcpEnabled
@@ -61,11 +61,18 @@ export function MachineAccessSettings({
   csrfToken: string;
   onRefresh: () => Promise<void>;
 }) {
-  const [draft, setDraft] = useState<MachineSettings | null>(status?.settings ?? null);
+  const [edit, setEdit] = useState<{ base: MachineSettings; draft: MachineSettings } | null>(null);
+  const draft = edit?.draft ?? status?.settings;
+  const dirty = !!edit;
+  const conflict = dirty && edit.base.revision !== status?.settings.revision;
+  const unavailable = !!loadError || !status?.settings;
+  const operational = !unavailable && status.settings.mcpEnabled && status.operational;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [modal, setModal] = useState<Modal>(null);
+  const [originChoice, setOriginChoice] = useState<"same" | "changed" | null>(null);
+  const [reviewRevision, setReviewRevision] = useState<number>();
   const [token, setToken] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [events, setEvents] = useState<TokenEvent[]>([]);
@@ -77,13 +84,15 @@ export function MachineAccessSettings({
     const { hasToken: _hasToken, tokenCreatedAt: _created, ...rest } = value;
     return rest;
   };
-  const dirty =
-    draft &&
-    status?.settings &&
-    JSON.stringify(editable(draft)) !== JSON.stringify(editable(status.settings));
-  useEffect(() => {
-    setDraft(status?.settings ?? null);
-  }, [status?.settings?.revision]);
+  function setDraft(next: MachineSettings) {
+    const base = edit?.base ?? status?.settings;
+    if (!base) return;
+    setEdit(
+      JSON.stringify(editable(next)) === JSON.stringify(editable(base))
+        ? null
+        : { base, draft: next },
+    );
+  }
   useEffect(() => {
     if (modal && !dialog.current?.open) {
       opener.current = document.activeElement as HTMLElement;
@@ -100,6 +109,8 @@ export function MachineAccessSettings({
     opener.current?.focus();
   }
   function open(value: Modal) {
+    setOriginChoice(null);
+    setReviewRevision(status?.settings.revision);
     setError("");
     setCopyStatus("");
     setModal(value);
@@ -116,16 +127,22 @@ export function MachineAccessSettings({
     }
   }
   async function save() {
-    if (!draft) return;
-    const saved = await saveMachineSettings(draft, csrfToken);
-    setDraft(saved.settings);
+    if (!draft || conflict || unavailable) return;
+    const saved = await saveMachineSettings(
+      draft,
+      csrfToken,
+      modal === "save" && confirmPublicOrigin,
+    );
     setNotice(
       saved.applyError ??
         "Settings saved. Access permissions apply immediately; network changes require recreation.",
     );
     await onRefresh();
+    setEdit(null);
   }
   async function perform(action: Exclude<Modal, null | "token">) {
+    if (unavailable || ((action === "save" || action === "apply") && (conflict || reviewBlocked)))
+      return;
     setBusy(true);
     setError("");
     try {
@@ -144,9 +161,9 @@ export function MachineAccessSettings({
         setNotice("Yard token revoked. Authenticated machine access requires a new token.");
       } else if (action === "apply") {
         if (!status?.settings) return;
-        await applyMachineNetwork(status.settings.revision, csrfToken);
+        await applyMachineNetwork(status.settings.revision, csrfToken, confirmPublicOrigin);
         setNotice(
-          "Network recreation started. Yard may disconnect briefly. Reconnect using the requested Yard address if its port or bind changes.",
+          "Network recreation started. Yard may disconnect briefly. Reconnect at the same public Yard URL.",
         );
         await onRefresh();
       } else await save();
@@ -172,6 +189,15 @@ export function MachineAccessSettings({
   }
   const network = status?.networkStatus;
   const applying = network?.job?.status === "running";
+  const reviewingNetwork = modal === "apply" || modal === "save";
+  const requestedYard = (modal === "save" ? draft : status?.settings)?.network.yard;
+  const checkPublicURL =
+    reviewingNetwork &&
+    (network?.applied?.yard.port !== requestedYard?.port ||
+      network?.applied?.yard.bind !== requestedYard?.bind);
+  const confirmPublicOrigin = checkPublicURL && originChoice === "same";
+  const changedDuringReview = reviewingNetwork && reviewRevision !== status?.settings.revision;
+  const reviewBlocked = changedDuringReview || (checkPublicURL && !confirmPublicOrigin);
   const modalTitle =
     modal === "rotate"
       ? "Generate a new Yard token?"
@@ -198,16 +224,14 @@ export function MachineAccessSettings({
         </h3>
         <span className={machineStyles.summaryState}>
           <span className={machineStyles.state}>
-            <span
-              className={machineStyles.dot}
-              data-ready={status?.settings.mcpEnabled === true}
-              aria-hidden="true"
-            />
-            {!status?.settings
+            <span className={machineStyles.dot} data-ready={operational} aria-hidden="true" />
+            {unavailable
               ? "Unavailable"
-              : status.settings.mcpEnabled
-                ? "Enabled"
-                : "Disabled"}
+              : !status.settings.mcpEnabled
+                ? "Disabled"
+                : operational
+                  ? "Enabled"
+                  : "Enabled, listener unavailable"}
           </span>
           <i className={`ph-bold ph-caret-right ${machineStyles.caret}`} aria-hidden="true" />
         </span>
@@ -221,7 +245,7 @@ export function MachineAccessSettings({
             {loadError}
           </p>
         )}
-        {!draft ? (
+        {unavailable && (
           <button
             type="button"
             className={styles.inspectButton}
@@ -231,14 +255,46 @@ export function MachineAccessSettings({
           >
             Retry machine settings
           </button>
-        ) : (
+        )}
+        {conflict && status && !loadError && (
+          <section aria-label="Settings conflict">
+            <p role="alert" className={settingsStyles.error}>
+              Settings changed elsewhere. Your edits are still in the form. Review the saved values
+              before discarding your draft.
+            </p>
+            <p className={settingsStyles.hint}>
+              Saved Yard endpoint {status.settings.network.yard.bind}:
+              {status.settings.network.yard.port} · MCP {status.settings.network.mcp.bind}:
+              {status.settings.network.mcp.port}
+            </p>
+            <p className={settingsStyles.hint}>
+              MCP {status.settings.mcpEnabled ? "on" : "off"} · Control API{" "}
+              {status.settings.apiEnabled ? "on" : "off"} · Authentication{" "}
+              {status.settings.authMode} · Writes {status.settings.write ? "on" : "off"} · Sensitive
+              reads {status.settings.secrets ? "on" : "off"} · Automatic recreation{" "}
+              {status.settings.autoApply ? "on" : "off"}
+            </p>
+            <button
+              type="button"
+              className={styles.inspectButton}
+              disabled={busy}
+              onClick={() => setEdit(null)}
+            >
+              Discard draft and load saved settings
+            </button>
+          </section>
+        )}
+        {draft && (
           <>
             <form
               onSubmit={(event) => {
                 void submit(event);
               }}
             >
-              <fieldset className={machineStyles.fields} disabled={busy || applying}>
+              <fieldset
+                className={machineStyles.fields}
+                disabled={busy || applying || unavailable || conflict}
+              >
                 <legend className={machineStyles.legend}>Direct access</legend>
                 <label className={machineStyles.check}>
                   <input
@@ -383,7 +439,7 @@ export function MachineAccessSettings({
                 <button
                   type="button"
                   className={styles.inspectButton}
-                  disabled={busy}
+                  disabled={busy || unavailable}
                   onClick={() => open("rotate")}
                 >
                   <i className="ph-bold ph-key" aria-hidden="true" />
@@ -392,7 +448,7 @@ export function MachineAccessSettings({
                 <button
                   type="button"
                   className={styles.inspectButton}
-                  disabled={busy}
+                  disabled={busy || unavailable}
                   onClick={() => {
                     open("history");
                     setEvents([]);
@@ -405,7 +461,7 @@ export function MachineAccessSettings({
                 <button
                   type="button"
                   className={styles.inspectButton}
-                  disabled={busy || !status?.settings.hasToken}
+                  disabled={busy || unavailable || !status?.settings.hasToken}
                   onClick={() => open("revoke")}
                 >
                   Revoke
@@ -437,7 +493,7 @@ export function MachineAccessSettings({
                     <button
                       type="button"
                       className={styles.inspectButton}
-                      disabled={busy || applying || !!dirty}
+                      disabled={busy || applying || dirty || unavailable}
                       onClick={() => open("apply")}
                     >
                       <i className="ph-bold ph-arrows-clockwise" aria-hidden="true" />
@@ -501,13 +557,55 @@ export function MachineAccessSettings({
                   briefly.
                 </p>
                 <p>
-                  Requested Yard: {(modal === "save" ? draft : status?.settings)?.network.yard.bind}
-                  :{(modal === "save" ? draft : status?.settings)?.network.yard.port}
+                  Requested Yard: {requestedYard?.bind}:{requestedYard?.port}
                 </p>
                 <p>
                   127.0.0.1 will only be reachable from the Docker host. Failed verification
                   triggers recovery to the previous configuration.
                 </p>
+                {changedDuringReview && (
+                  <p role="alert">
+                    Settings changed during review. Cancel and review the current values.
+                  </p>
+                )}
+                {checkPublicURL && (
+                  <fieldset className={machineStyles.fields} disabled={busy}>
+                    <legend className={machineStyles.legend}>
+                      Will the public Yard URL change?
+                    </legend>
+                    <label className={machineStyles.check}>
+                      <input
+                        type="radio"
+                        name={prefix + "-origin"}
+                        checked={originChoice === "changed"}
+                        onChange={() => setOriginChoice("changed")}
+                      />
+                      Yes, I will use a different address or port
+                    </label>
+                    <label className={machineStyles.check}>
+                      <input
+                        type="radio"
+                        name={prefix + "-origin"}
+                        checked={originChoice === "same"}
+                        onChange={() => setOriginChoice("same")}
+                      />
+                      No, {window.location.origin} will still reach Yard
+                    </label>
+                    {originChoice === "changed" ? (
+                      <p role="status">
+                        A new public address needs a new NoX Login callback. Cancel here, set
+                        NOX_PUBLIC_URL and the new port in the host Compose configuration, then
+                        recreate auth-setup and nox-yard together.
+                      </p>
+                    ) : (
+                      <p>
+                        If you access Yard directly on the port being changed, choose Yes. If a
+                        proxy keeps the same public URL, update its upstream to reach the new
+                        binding.
+                      </p>
+                    )}
+                  </fieldset>
+                )}
               </>
             )}
             {modal === "history" && (
@@ -577,7 +675,7 @@ export function MachineAccessSettings({
                 <button
                   type="button"
                   className={styles.inspectButton}
-                  disabled={busy}
+                  disabled={busy || unavailable || reviewBlocked || (conflict && reviewingNetwork)}
                   onClick={() => {
                     void perform(modal);
                   }}

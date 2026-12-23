@@ -207,7 +207,7 @@ func (m *Manager) applyOverride(ctx context.Context, name string, input Override
 	if m.changes != nil {
 		m.changes.Notify(inventory.Change{Inventory: true})
 	}
-	return m.Configuration(ctx, name)
+	return m.configurationAfterCommit(ctx, after), nil
 }
 
 func (m *Manager) configurationJob(ctx context.Context, name string, operation func(context.Context) (FileConfigurationView, error)) (FileConfigurationView, error) {

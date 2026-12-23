@@ -48,12 +48,12 @@ func (s *Service) ProjectLogExport(ctx context.Context, id, containerID string, 
 		}
 	}
 	controller, ok := s.Managed.(interface {
-		ProjectLogExport(context.Context, string, *string) (logexport.Status, error)
+		ProjectLogExport(context.Context, string, string, *string) (logexport.Status, error)
 	})
 	if !ok {
 		return logexport.Status{}, ErrUnavailable
 	}
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	return controller.ProjectLogExport(bounded, selected.Name, content)
+	return controller.ProjectLogExport(bounded, selected.ID, selected.Name, content)
 }

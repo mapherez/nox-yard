@@ -261,7 +261,9 @@ func finishSchedule(tx *sql.Tx, id, status, outcome, message string) error {
 		}
 	}
 	if job.Operation == "remove" && status == "succeeded" {
-		_, err = tx.Exec(`UPDATE project_schedules SET enabled=0,next_at=0 WHERE target_id=? OR key IN (SELECT value FROM json_each(?))`, job.TargetID, mustJSON(job.Resources))
+		// A Compose parent is reserved when removing a member. Only the
+		// removed identity (or its original standalone key) loses its schedule.
+		_, err = tx.Exec(`UPDATE project_schedules SET enabled=0,next_at=0 WHERE target_id=? OR key=?`, job.TargetID, job.TargetID)
 		if err != nil {
 			return err
 		}

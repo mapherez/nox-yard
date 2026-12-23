@@ -249,14 +249,20 @@ SELECT related.value FROM target_aliases a
 JOIN operation_jobs j ON j.domain='engine' AND j.operation IN ('update','recreate') AND substr(j.target_id,1,10)='container:'
 JOIN json_each(j.resources_json) matched ON matched.value=a.value
 JOIN json_each(j.resources_json) related ON substr(related.value,1,10)='container:'
-) SELECT ` + jobColumns + ` FROM operation_jobs WHERE (? = '' OR target_id IN (SELECT value FROM target_aliases) OR EXISTS (SELECT 1 FROM json_each(resources_json) WHERE value IN (SELECT value FROM target_aliases)))`
-	if active {
-		query += " AND (status = 'running' OR outcome = 'recovery_required')"
-	}
-	query += " ORDER BY created_at DESC, rowid DESC"
+), matched_jobs AS (
+SELECT rowid AS seq, created_at, status, outcome FROM operation_jobs
+WHERE (? = '' OR target_id IN (SELECT value FROM target_aliases)
+  OR EXISTS (SELECT 1 FROM json_each(resources_json) WHERE value IN (SELECT value FROM target_aliases)))
+) SELECT ` + jobColumns + ` FROM operation_jobs WHERE rowid IN (
+SELECT seq FROM matched_jobs WHERE status='running' OR outcome='recovery_required'`
 	if !active {
-		query += " LIMIT 30"
+		// Limit only completed jobs. Recovery controls must remain reachable even
+		// when newer skipped occurrences fill the recent history.
+		query += ` UNION ALL SELECT seq FROM (
+SELECT seq FROM matched_jobs WHERE status!='running' AND outcome!='recovery_required'
+ORDER BY created_at DESC,seq DESC LIMIT 30)`
 	}
+	query += ") ORDER BY created_at DESC, rowid DESC"
 	rows, err := s.db.QueryContext(ctx, query, target, target)
 	if err != nil {
 		return nil, err

@@ -60,3 +60,34 @@ func (s *Store) SetFileConfiguration(v FileConfiguration) error {
 	_, err := s.db.Exec(`INSERT INTO file_configurations(name,directory,compose_files,state,error,context_json) VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET directory=excluded.directory,compose_files=excluded.compose_files,state=excluded.state,error=excluded.error,context_json=CASE WHEN excluded.context_json='{}' THEN file_configurations.context_json ELSE excluded.context_json END`, v.Name, v.Directory, v.ComposeFiles, v.State, v.Error, v.Context)
 	return err
 }
+
+// ObserveFileConfiguration saves discovered labels only if the row still matches
+// what the reader saw before inspecting Docker. A committed edit takes priority.
+func (s *Store) ObserveFileConfiguration(previous *FileConfiguration, next FileConfiguration) error {
+	var result sql.Result
+	var err error
+	if previous == nil {
+		result, err = s.db.Exec(`INSERT INTO file_configurations(name,directory,compose_files,state,error,context_json)
+			VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING`, next.Name, next.Directory, next.ComposeFiles, next.State, next.Error, next.Context)
+	} else {
+		if *previous == next {
+			return nil
+		}
+		result, err = s.db.Exec(`UPDATE file_configurations SET directory=?,compose_files=?,state=?,error=?,context_json=?
+			WHERE name=? AND directory=? AND compose_files=? AND state=? AND error=? AND context_json=?`,
+			next.Directory, next.ComposeFiles, next.State, next.Error, next.Context, next.Name,
+			previous.Directory, previous.ComposeFiles, previous.State, previous.Error, previous.Context)
+	}
+	if err = changed(result, err); err != ErrJobChanged {
+		return err
+	}
+	// Two first-time readers can discover the same location concurrently.
+	current, found, err := s.FileConfiguration(next.Name)
+	if err != nil {
+		return err
+	}
+	if found && current == next {
+		return nil
+	}
+	return ErrJobChanged
+}

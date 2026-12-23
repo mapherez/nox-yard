@@ -36,5 +36,11 @@ func (s *Server) recreateOperation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, problem.Message)
 		return
 	}
+	if preview, ok := output.(recreate.Preview); ok && len(preview.Services) > 0 {
+		output = struct {
+			recreate.Preview
+			Services []recreate.ServicePlan `json:"services"`
+		}{preview, preview.Services}
+	}
 	writeJSON(w, status, output)
 }

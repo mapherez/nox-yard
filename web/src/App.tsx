@@ -80,26 +80,6 @@ export default function App() {
 
   useEffect(() => {
     if (view.kind !== "dashboard") return;
-    const interval = window.setInterval(
-      () => {
-        if (document.visibilityState !== "visible") return;
-        getBootstrap()
-          .then((result) => {
-            if (!result.authenticated) {
-              setView(viewFromBootstrap(result));
-              return;
-            }
-            if (result.renewLogin) window.location.assign(noXLoginURL());
-          })
-          .catch(() => {});
-      },
-      60 * 60 * 1000,
-    );
-    return () => window.clearInterval(interval);
-  }, [view.kind]);
-
-  useEffect(() => {
-    if (view.kind !== "dashboard") return;
     const expire = () => setView({ kind: "login" });
     window.addEventListener(sessionExpiredEvent, expire);
     return () => window.removeEventListener(sessionExpiredEvent, expire);
@@ -164,15 +144,99 @@ export default function App() {
 
   if (view.kind === "dashboard") {
     return (
-      <Dashboard
-        username={view.username}
-        csrfToken={view.csrfToken}
-        onSignOut={() => setView({ kind: "login" })}
-      />
+      <>
+        <Dashboard
+          username={view.username}
+          csrfToken={view.csrfToken}
+          onSignOut={() => setView({ kind: "login" })}
+        />
+        <SessionRenewal />
+      </>
     );
   }
 
   return <NoXLogin available={view.available !== false} reason={view.reason} />;
+}
+
+function SessionRenewal() {
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [deferred, setDeferred] = useState(false);
+  const editor = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const interval = window.setInterval(
+      async () => {
+        if (document.visibilityState !== "visible" || pending) return;
+        pending = true;
+        try {
+          const result = await getBootstrap();
+          if (!active) return;
+          if (!result.authenticated) {
+            window.dispatchEvent(new Event(sessionExpiredEvent));
+            return;
+          }
+          if (!result.renewLogin) {
+            setExpiresAt(null);
+            setDeferred(false);
+            return;
+          }
+          editor.current =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          setExpiresAt(result.sessionExpiresAt ?? 0);
+          setDeferred(false);
+        } catch {
+          // A temporary read error leaves the existing session checks in charge.
+        } finally {
+          pending = false;
+        }
+      },
+      deferred ? 5 * 60 * 1000 : 60 * 60 * 1000,
+    );
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [deferred]);
+  return (
+    <ConfirmationDialog
+      open={expiresAt !== null && !deferred}
+      title="Renew your sign-in?"
+      onClose={() => setDeferred(true)}
+      returnFocusRef={editor}
+      actions={
+        <>
+          <button
+            type="button"
+            className={styles.inspectButton}
+            autoFocus
+            onClick={() => setDeferred(true)}
+          >
+            Keep editing
+          </button>
+          <button
+            type="button"
+            className={styles.inspectButton}
+            onClick={() => window.location.assign(noXLoginURL())}
+          >
+            Discard unsaved changes and renew
+          </button>
+        </>
+      }
+    >
+      <p>
+        Signing in again leaves this page and discards unsaved edits. You can finish and save your
+        work first.
+      </p>
+      {!!expiresAt && (
+        <p>The current server session expires on {new Date(expiresAt * 1000).toLocaleString()}.</p>
+      )}
+      <p>
+        If you keep editing, Yard will check again in five minutes. This does not extend your
+        session.
+      </p>
+    </ConfirmationDialog>
+  );
 }
 
 function Brand() {
@@ -277,7 +341,6 @@ function Dashboard({
       }
     } catch (cause) {
       if (!controller.signal.aborted) {
-        setMachineStatus(null);
         setMachineError(cause instanceof Error ? cause.message : "Unable to read MCP status.");
       }
     }
@@ -497,7 +560,7 @@ function Dashboard({
             {!compactSidebar && <span>Settings</span>}
           </button>
           <MCPIndicator
-            status={machineStatus}
+            status={machineError ? null : machineStatus}
             compact={compactSidebar}
             onClick={() => {
               setMenuOpen(false);
@@ -725,6 +788,8 @@ function Dashboard({
         </main>
       </div>
       <ProjectDrawer
+        key={selected?.id}
+        inventoryError={inventoryError}
         project={selected}
         missing={Boolean(selected && !liveSelection)}
         csrfToken={csrfToken}
@@ -764,6 +829,7 @@ type RemovalTarget = {
 };
 
 function ProjectDrawer({
+  inventoryError,
   project,
   missing,
   csrfToken,
@@ -771,13 +837,20 @@ function ProjectDrawer({
   onClose,
 }: {
   project?: Project;
+  inventoryError: string;
   missing: boolean;
   csrfToken: string;
   onChanged: () => void;
   onClose: () => void;
 }) {
   const operations = useOperationHistory(project?.id, onChanged);
-  const configuration = useProjectConfiguration(project?.id, csrfToken, project?.operation);
+  const inventoryStale = missing || Boolean(inventoryError);
+  const configuration = useProjectConfiguration(
+    project?.id,
+    csrfToken,
+    project?.operation,
+    inventoryStale,
+  );
   const dialogRef = useRef<HTMLDialogElement>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const backdropPointer = useRef(false);
@@ -789,11 +862,18 @@ function ProjectDrawer({
   const containerButtonsRef = useRef<Record<string, HTMLButtonElement | null>>({});
   const lastSelectionRef = useRef<string | null>(null);
   const tabsID = useId();
-  const [discardOpen, setDiscardOpen] = useState(false);
-  const dismiss = useCallback(() => {
-    if (configuration.hasUnsavedChanges) setDiscardOpen(true);
-    else onClose();
-  }, [configuration.hasUnsavedChanges, onClose]);
+  const [scheduleDirty, setScheduleDirty] = useState(false);
+  const [discardAction, setDiscardAction] = useState<(() => void) | null>(null);
+  const discardOpen = discardAction !== null;
+  const unsaved = configuration.hasUnsavedChanges || scheduleDirty;
+  const navigate = useCallback(
+    (action: () => void, wouldLoseChanges = unsaved) => {
+      if (wouldLoseChanges) setDiscardAction(() => action);
+      else action();
+    },
+    [unsaved],
+  );
+  const dismiss = useCallback(() => navigate(onClose), [navigate, onClose]);
   const [selectedContainerID, setSelectedContainerID] = useState<string | null>(null);
   const [retainedContainer, setRetainedContainer] = useState<{
     projectID: string;
@@ -806,15 +886,6 @@ function ProjectDrawer({
   const [removalTarget, setRemovalTarget] = useState<RemovalTarget | null>(null);
   const [recreateTarget, setRecreateTarget] = useState<RecreateTarget | null>(null);
   useDrawerSwipe(dialogRef, "right", Boolean(project) && !discardOpen, dismiss);
-
-  useEffect(() => {
-    setActionMessage("");
-    setActionError("");
-    setSelectedContainerID(null);
-    setActiveTab("details");
-    lastSelectionRef.current = null;
-    setDiscardOpen(false);
-  }, [project?.id]);
 
   useEffect(() => {
     if (selectedContainerID) backButtonRef.current?.focus();
@@ -836,6 +907,13 @@ function ProjectDrawer({
     if (project && liveContainer)
       setRetainedContainer({ projectID: project.id, container: liveContainer });
   }, [project?.id, liveContainer]);
+  const unavailable = inventoryStale || Boolean(activeContainer && !liveContainer);
+  useEffect(() => {
+    if (unavailable) {
+      setRemovalTarget(null);
+      setRecreateTarget(null);
+    }
+  }, [unavailable]);
   const terminalUnavailable = Boolean(
     project &&
     (project.containers.length === 0 ||
@@ -858,18 +936,23 @@ function ProjectDrawer({
       (tab === "logs" && project?.containers.length === 0)
     )
       return;
-    setActiveTab(tab);
-    contentRef.current?.scrollTo({ top: 0 });
-    if (focus)
-      (tab === "details"
-        ? detailsTabRef
-        : tab === "logs"
-          ? logsTabRef
-          : terminalTabRef
-      ).current?.focus();
+    if (tab === activeTab) return;
+    navigate(() => {
+      setActiveTab(tab);
+      contentRef.current?.scrollTo({ top: 0 });
+      if (focus)
+        (tab === "details"
+          ? detailsTabRef
+          : tab === "logs"
+            ? logsTabRef
+            : terminalTabRef
+        ).current?.focus();
+    });
   }
 
+  const actionVersion = useRef(0);
   function showContainer(id: string | null) {
+    actionVersion.current++;
     if (id) lastSelectionRef.current = id;
     setSelectedContainerID(id);
     setActionMessage("");
@@ -878,6 +961,8 @@ function ProjectDrawer({
   }
 
   async function runAction(target: "project" | "container", id: string, action: LifecycleAction) {
+    if (unavailable || busyTarget !== null) return;
+    const version = ++actionVersion.current;
     setBusyTarget(id);
     setActionMessage(
       `${action === "restart" ? "Restarting" : action === "stop" ? "Stopping" : "Starting"}…`,
@@ -888,6 +973,9 @@ function ProjectDrawer({
         target === "project"
           ? await runProjectAction(id, action, csrfToken)
           : await runContainerAction(id, action, csrfToken);
+      onChanged();
+      if (result.queued) window.setTimeout(onChanged, 12_000);
+      if (version !== actionVersion.current) return;
       const label = target === "project" ? "project" : "container";
       const verb: Record<LifecycleAction, string> = {
         start: "started",
@@ -902,17 +990,18 @@ function ProjectDrawer({
       );
       if (result.failed)
         setActionError(result.errors?.join(" ") || `${result.failed} ${label} actions failed.`);
-      onChanged();
-      if (result.queued) window.setTimeout(onChanged, 12_000);
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : "Unable to complete the action.");
       onChanged();
+      if (version !== actionVersion.current) return;
+      setActionError(cause instanceof Error ? cause.message : "Unable to complete the action.");
     } finally {
       setBusyTarget(null);
     }
   }
 
   async function runMaintenance(target: "project" | "container", id: string) {
+    if (unavailable || busyTarget !== null) return;
+    const version = ++actionVersion.current;
     setBusyTarget(id);
     setActionMessage("Pulling images… Containers will keep running.");
     setActionError("");
@@ -921,6 +1010,7 @@ function ProjectDrawer({
         target === "project"
           ? await pullProjectImages(id, csrfToken)
           : await pullContainerImage(id, csrfToken);
+      if (version !== actionVersion.current) return;
       setActionMessage(
         result.succeeded
           ? `Pulled ${result.succeeded} ${result.succeeded === 1 ? "image" : "images"}. Running containers were not changed.`
@@ -929,9 +1019,10 @@ function ProjectDrawer({
       if (result.failed)
         setActionError(result.errors?.join(" ") || `${result.failed} operations failed.`);
     } catch (cause) {
+      onChanged();
+      if (version !== actionVersion.current) return;
       setActionMessage("");
       setActionError(cause instanceof Error ? cause.message : "Unable to complete the operation.");
-      onChanged();
     } finally {
       setBusyTarget(null);
     }
@@ -962,7 +1053,7 @@ function ProjectDrawer({
           event.currentTarget.style.animation = "none";
           event.currentTarget.showModal();
           if (focused?.isConnected) focused.focus({ preventScroll: true });
-          if (configuration.hasUnsavedChanges) setDiscardOpen(true);
+          if (unsaved) setDiscardAction(() => onClose);
         }}
         onCancel={(event) => {
           event.preventDefault();
@@ -1001,6 +1092,15 @@ function ProjectDrawer({
                 <i className="ph-bold ph-x" aria-hidden="true" />
               </button>
             </header>
+            {unavailable && (
+              <p className={styles.detailSummary} role="alert">
+                {inventoryError && <>{inventoryError} Showing the last known inventory. </>}
+                Actions are unavailable until the target is confirmed.{" "}
+                <button className={styles.inspectButton} type="button" onClick={onChanged}>
+                  Refresh inventory
+                </button>
+              </p>
+            )}
             {missing && (
               <p className={styles.detailSummary} role="status">
                 This project is missing from the latest inventory. Your unsaved edits are kept.
@@ -1101,7 +1201,7 @@ function ProjectDrawer({
                       project={project}
                       csrfToken={csrfToken}
                       onChanged={onChanged}
-                      busy={operations.blocked}
+                      busy={unavailable || operations.blocked}
                       onAccepted={operations.refresh}
                       onRecreate={() =>
                         setRecreateTarget({
@@ -1125,7 +1225,9 @@ function ProjectDrawer({
                       ref={backButtonRef}
                       type="button"
                       className={styles.backButton}
-                      onClick={() => showContainer(null)}
+                      onClick={() =>
+                        navigate(() => showContainer(null), configuration.hasUnsavedVariable)
+                      }
                     >
                       <i className="ph-bold ph-arrow-left" aria-hidden="true" />
                       Back to project
@@ -1142,7 +1244,10 @@ function ProjectDrawer({
                               project.name === "nox-yard" && container.service === "nox-yard",
                           )}
                           busy={
-                            busyTarget !== null || Boolean(project.operation) || operations.blocked
+                            unavailable ||
+                            busyTarget !== null ||
+                            Boolean(project.operation) ||
+                            operations.blocked
                           }
                           onRun={(action) => runAction("project", project.id, action)}
                           pullLabel="Pull"
@@ -1200,6 +1305,7 @@ function ProjectDrawer({
                       csrfToken={csrfToken}
                       busy={
                         busyTarget !== null ||
+                        unavailable ||
                         Boolean(activeContainer.operation) ||
                         operations.blocked
                       }
@@ -1224,12 +1330,7 @@ function ProjectDrawer({
                           ? "Remove project"
                           : "Remove container"
                       }
-                      onPull={() => {
-                        void runMaintenance(
-                          project.kind === "external-compose" ? "project" : "container",
-                          project.kind === "external-compose" ? project.id : activeContainer.id,
-                        );
-                      }}
+                      onPull={() => void runMaintenance("container", activeContainer.id)}
                       onRemove={() =>
                         setRemovalTarget(
                           project.kind === "external-compose" && project.containers.length === 1
@@ -1257,7 +1358,9 @@ function ProjectDrawer({
                             }}
                             type="button"
                             className={styles.containerChoice}
-                            onClick={() => showContainer(container.id)}
+                            onClick={() =>
+                              navigate(() => showContainer(container.id), scheduleDirty)
+                            }
                           >
                             <span className={styles.containerChoiceName}>
                               <strong>{container.service || container.name}</strong>
@@ -1281,6 +1384,8 @@ function ProjectDrawer({
                     {(!activeContainer || project.kind === "standalone") && (
                       <ProjectSchedule
                         key={`schedule:${project.id}`}
+                        onDirtyChange={setScheduleDirty}
+                        readOnly={inventoryStale}
                         target={project.id}
                         revision={operations.history
                           .map((job) => `${job.id}:${job.updatedAt}:${job.outcome}`)
@@ -1307,15 +1412,17 @@ function ProjectDrawer({
                 <LogsPanel
                   key={project.id}
                   project={project}
-                  preferredContainerID={activeContainer?.id}
+                  preferredContainerID={selectedContainerID ?? undefined}
                   csrfToken={csrfToken}
                   onSelectContainer={setSelectedContainerID}
                 />
+              ) : inventoryStale ? (
+                <p role="status">Refresh inventory before connecting to a terminal.</p>
               ) : (
                 <TerminalPanel
                   key={project.id}
                   project={project}
-                  preferredContainerID={activeContainer?.id}
+                  preferredContainerID={selectedContainerID ?? undefined}
                   csrfToken={csrfToken}
                   onSelectContainer={setSelectedContainerID}
                 />
@@ -1327,7 +1434,7 @@ function ProjectDrawer({
       <ConfirmationDialog
         open={discardOpen && Boolean(project)}
         title="Unsaved changes"
-        onClose={() => setDiscardOpen(false)}
+        onClose={() => setDiscardAction(null)}
         returnFocusRef={lastFocusedRef}
         actions={
           <>
@@ -1335,7 +1442,7 @@ function ProjectDrawer({
               type="button"
               className={styles.inspectButton}
               autoFocus
-              onClick={() => setDiscardOpen(false)}
+              onClick={() => setDiscardAction(null)}
             >
               No
             </button>
@@ -1343,8 +1450,8 @@ function ProjectDrawer({
               type="button"
               className={styles.inspectButton}
               onClick={() => {
-                setDiscardOpen(false);
-                onClose();
+                setDiscardAction(null);
+                discardAction?.();
               }}
             >
               Yes
@@ -2072,9 +2179,13 @@ function RemoveConfirmation({
           {plan && !report && (
             <>
               <p>
-                Yard will stop and remove the selected containers, then attempt to delete the
-                volumes, networks, and images marked "will remove" below. Items marked "will keep"
-                remain on the host for the stated reason.
+                Yard will try to stop and remove the selected containers. If a graceful stop or
+                removal fails, Docker may force-remove only the confirmed container IDs. Shut down
+                applications first if they need time to save data.
+              </p>
+              <p>
+                Yard then tries to delete the volumes, networks, and images marked "will remove".
+                Items marked "will keep" remain on the host for the stated reason.
               </p>
               <RemovalItems
                 items={plan.items.map((item) => ({
@@ -2191,7 +2302,9 @@ function SettingsDrawer({
   }, [open, focusMCP]);
   const [status, setStatus] = useState<SelfUpdateStatus | null>(null);
   const [projectsBase, setProjectsBase] = useState("");
-  const [savedProjectsBase, setSavedProjectsBase] = useState("");
+  const [savedProjectsBase, setSavedProjectsBase] = useState<string | null>(null);
+  const directoryRequest = useRef(0);
+  const directorySave = useRef<Promise<unknown> | null>(null);
   const [savingProjectsBase, setSavingProjectsBase] = useState(false);
   const [projectsError, setProjectsError] = useState("");
   const [error, setError] = useState("");
@@ -2208,21 +2321,29 @@ function SettingsDrawer({
     if (!open) return;
     setStatus(null);
     setError("");
-    let settingsActive = true;
+    const request = ++directoryRequest.current;
+    setSavedProjectsBase(null);
+    setSavingProjectsBase(false);
+    setProjectsBase("");
     setProjectsError("");
-    void getManagedSettings()
-      .then((settings) => {
-        if (settingsActive) {
+    async function loadDirectory() {
+      try {
+        // A save from an earlier opening may still be in flight.
+        if (directorySave.current) await directorySave.current.catch(() => {});
+        if (request !== directoryRequest.current) return;
+        const settings = await getManagedSettings();
+        if (request === directoryRequest.current) {
           setProjectsBase(settings.projectsBase);
           setSavedProjectsBase(settings.projectsBase);
         }
-      })
-      .catch((cause: unknown) => {
-        if (settingsActive)
+      } catch (cause) {
+        if (request === directoryRequest.current)
           setProjectsError(
             cause instanceof Error ? cause.message : "Unable to load projects directory.",
           );
-      });
+      }
+    }
+    void loadDirectory();
     let active = true;
     const controller = new AbortController();
     async function refresh() {
@@ -2246,7 +2367,7 @@ function SettingsDrawer({
     document.addEventListener("visibilitychange", refresh);
     return () => {
       active = false;
-      settingsActive = false;
+      directoryRequest.current++;
       controller.abort();
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refresh);
@@ -2267,18 +2388,30 @@ function SettingsDrawer({
 
   async function saveProjectsDirectory(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (
+      savingProjectsBase ||
+      savedProjectsBase === null ||
+      projectsBase.trim() === savedProjectsBase
+    )
+      return;
+    const request = ++directoryRequest.current;
     setSavingProjectsBase(true);
     setProjectsError("");
+    const pending = saveManagedSettings(projectsBase, csrfToken);
+    directorySave.current = pending;
     try {
-      const settings = await saveManagedSettings(projectsBase, csrfToken);
+      const settings = await pending;
+      if (request !== directoryRequest.current) return;
       setProjectsBase(settings.projectsBase);
       setSavedProjectsBase(settings.projectsBase);
     } catch (cause) {
-      setProjectsError(
-        cause instanceof Error ? cause.message : "Unable to save projects directory.",
-      );
+      if (request === directoryRequest.current)
+        setProjectsError(
+          cause instanceof Error ? cause.message : "Unable to save projects directory.",
+        );
     } finally {
-      setSavingProjectsBase(false);
+      if (directorySave.current === pending) directorySave.current = null;
+      if (request === directoryRequest.current) setSavingProjectsBase(false);
     }
   }
 
@@ -2419,6 +2552,7 @@ function SettingsDrawer({
                   className={settingsStyles.input}
                   type="text"
                   value={projectsBase}
+                  disabled={savedProjectsBase === null || savingProjectsBase}
                   onChange={(event) => setProjectsBase(event.target.value)}
                   placeholder="/home/username/projects"
                   required
@@ -2431,7 +2565,11 @@ function SettingsDrawer({
               <button
                 type="submit"
                 className={`${styles.inspectButton} ${settingsStyles.action}`}
-                disabled={savingProjectsBase || projectsBase.trim() === savedProjectsBase}
+                disabled={
+                  savedProjectsBase === null ||
+                  savingProjectsBase ||
+                  projectsBase.trim() === savedProjectsBase
+                }
               >
                 <i className="ph-bold ph-check" aria-hidden="true" />
                 {savingProjectsBase ? "Saving…" : "Save directory"}
@@ -2452,13 +2590,14 @@ function SettingsDrawer({
               <div>
                 <dt>Exported logs</dt>
                 <dd>
-                  <code>BASE/PROJECT_NAME/logs</code>
+                  <code>BASE/PROJECT_NAME/logs/compose</code>
                 </dd>
               </div>
             </dl>
             <p className={settingsStyles.hint}>
               Existing Compose files stay in their current location. Relative bind mounts use that
-              location. Standalone log folders use the container name.
+              location. Standalone exports use a container-ID subfolder in BASE/CONTAINER_NAME/logs.
+              Older exports remain in the parent logs folder.
             </p>
           </section>
           {open && <SuiteSettings csrfToken={csrfToken} />}
@@ -2555,6 +2694,12 @@ function ContainerInspectionView({
   onHide: () => void;
 }) {
   const sectionID = useId();
+  const environment = [...inspection.environment];
+  const runtimeNames = new Set(inspection.environment.map((item) => item.name));
+  for (const variable of configuration?.configuration?.variables ?? []) {
+    if (variable.service === service && !runtimeNames.has(variable.name))
+      environment.push({ name: variable.name });
+  }
   return (
     <>
       <p className={styles.containerID}>
@@ -2617,7 +2762,7 @@ function ContainerInspectionView({
       <section className={styles.inspectSection} aria-labelledby={`${sectionID}-environment-title`}>
         <div className={styles.inspectSectionHeading}>
           <h3 id={`${sectionID}-environment-title`}>Environment variables</h3>
-          {inspection.environment.length > 0 && (
+          {environment.length > 0 && (
             <button
               type="button"
               className={styles.inspectButton}
@@ -2628,13 +2773,16 @@ function ContainerInspectionView({
             </button>
           )}
         </div>
-        {inspection.environment.length === 0 ? (
+        {environment.length === 0 ? (
           <p>None configured</p>
         ) : (
           <dl className={styles.environmentList}>
-            {inspection.environment.map((variable, index) => (
+            {environment.map((variable, index) => (
               <div key={`${variable.name}-${index}`}>
-                <dt>{variable.name}</dt>
+                <dt>
+                  {variable.name}
+                  {!runtimeNames.has(variable.name) && <small> · Saved only</small>}
+                </dt>
                 <dd>
                   <EnvironmentValue
                     name={variable.name}

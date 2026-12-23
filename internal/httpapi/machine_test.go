@@ -110,7 +110,7 @@ func TestMachineAutomaticApplyPersistsBeforeLaunchingAndReportsFailure(t *testin
 		t.Fatal(err)
 	}
 	calls := 0
-	api.ConfigureMachineAccess(nil, func(_ context.Context, revision int64) (store.Job, error) {
+	api.ConfigureMachineAccess(nil, func(_ context.Context, revision int64, _ string) (store.Job, error) {
 		calls++
 		saved, err := data.MachineSettings()
 		if err != nil || saved.Revision != revision || saved.Network.MCP.Port != 18096 {

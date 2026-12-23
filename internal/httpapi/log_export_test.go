@@ -20,19 +20,21 @@ func (r *exportInventory) Snapshot(context.Context) (inventory.Snapshot, error) 
 
 type exportManager struct {
 	*managed.Manager
-	reads, writes int
-	name, content string
+	reads, writes            int
+	projectID, name, content string
 }
 
-func (m *exportManager) ProjectLogExport(_ context.Context, name string, content *string) (logexport.Status, error) {
+func (m *exportManager) ProjectLogExport(_ context.Context, projectID, name string, content *string) (logexport.Status, error) {
 	m.name = name
+	m.projectID = projectID
+	scope, _ := logexport.Scope(projectID, name)
 	if content == nil {
 		m.reads++
 	} else {
 		m.writes++
 		m.content = *content
 	}
-	return logexport.Status{Available: true, Directory: "/srv/projects/" + name + "/logs", Filename: "2026-10-20-11-37.txt", ExportedAt: "2026-10-20T11:37:00Z"}, nil
+	return logexport.Status{Available: true, Directory: "/srv/projects/" + name + "/logs/" + scope, Filename: "2026-10-20-11-37.txt", ExportedAt: "2026-10-20T11:37:00Z"}, nil
 }
 
 func TestLogExportRequiresSessionConfirmationAndProjectMembership(t *testing.T) {
@@ -83,11 +85,11 @@ func TestLogExportRequiresSessionConfirmationAndProjectMembership(t *testing.T) 
 	if w := request("GET", "compose:sample", "http://yard.test", "", "", true); w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if w := request("POST", "compose:sample", "http://yard.test", session.CSRFToken, valid, true); w.Code != 201 || fake.name != "sample" || fake.content != "fixture log\n" {
+	if w := request("POST", "compose:sample", "http://yard.test", session.CSRFToken, valid, true); w.Code != 201 || fake.projectID != "compose:sample" || fake.name != "sample" || fake.content != "fixture log\n" {
 		t.Fatal(w.Code, fake.name, fake.content)
 	}
 	standalone := strings.ReplaceAll(valid, strings.Repeat("a", 64), strings.Repeat("b", 64))
-	if w := request("POST", "container:"+strings.Repeat("b", 64), "http://yard.test", session.CSRFToken, standalone, true); w.Code != 201 || fake.name != "standalone" {
+	if w := request("POST", "container:"+strings.Repeat("b", 64), "http://yard.test", session.CSRFToken, standalone, true); w.Code != 201 || fake.name != "standalone" || fake.projectID != "container:"+strings.Repeat("b", 64) {
 		t.Fatal(w.Code, fake.name)
 	}
 }

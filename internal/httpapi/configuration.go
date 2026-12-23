@@ -50,7 +50,27 @@ func (s *Server) projectConfiguration(w http.ResponseWriter, r *http.Request) {
 		writeConfigurationError(w, code, problem.Message, err)
 		return
 	}
+	if view, ok := output.(managed.FileConfigurationView); ok {
+		output = browserConfiguration(view)
+	}
 	writeJSON(w, http.StatusOK, output)
+}
+
+// Keep browser editor metadata out of the versioned MCP tool contracts.
+func browserConfiguration(view managed.FileConfigurationView) any {
+	type variable struct {
+		managed.ConfigurationVariable
+		Unset bool `json:"unset,omitempty"`
+	}
+	variables := make([]variable, 0, len(view.Variables))
+	for _, v := range view.Variables {
+		variables = append(variables, variable{v, v.Unset})
+	}
+	return struct {
+		managed.FileConfigurationView
+		Variables      []variable `json:"variables"`
+		RefreshWarning string     `json:"refreshWarning,omitempty"`
+	}{view, variables, view.RefreshWarning}
 }
 
 func writeConfigurationError(w http.ResponseWriter, status int, message string, err error) {

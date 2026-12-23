@@ -33,6 +33,7 @@ var ErrInvalidInterval = errors.New("check interval must be 5, 15, 30, 60, or 36
 type Manager struct {
 	Files         *managed.Manager
 	Target        string
+	containerID   string
 	location      *time.Location
 	store         *store.Store
 	buildSHA      string
@@ -191,12 +192,17 @@ func (m *Manager) scheduleTarget() string {
 	return "compose:nox-yard"
 }
 
+// ScheduleIdentity is populated only after validating the running Yard container.
+func (m *Manager) ScheduleIdentity() (string, string) { return m.Target, m.containerID }
+
 func (m *Manager) InitializeDaily(ctx context.Context, location *time.Location) error {
 	m.Target = "compose:nox-yard"
+	m.containerID = ""
 	if cli, err := client.New(client.WithHost("unix:///var/run/docker.sock")); err == nil {
 		if current, err := ownContainer(ctx, cli); err == nil && current.Config != nil {
 			if name := current.Config.Labels["com.docker.compose.project"]; name != "" {
 				m.Target = "compose:" + name
+				m.containerID = current.ID
 			}
 		}
 		_ = cli.Close()

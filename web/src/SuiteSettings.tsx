@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getSuiteStatus, retrySuiteDeployment, type SuiteStatus } from "./api";
 import styles from "./SettingsDrawer.module.css";
 import app from "./App.module.css";
@@ -7,45 +7,46 @@ export function SuiteSettings({ csrfToken }: { csrfToken: string }) {
   const [status, setStatus] = useState<SuiteStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const sequence = useRef(0);
+  const retrying = useRef(false);
   const refresh = useCallback(async () => {
+    if (retrying.current) return;
+    const request = ++sequence.current;
     try {
-      setStatus(await getSuiteStatus());
+      const next = await getSuiteStatus();
+      if (request !== sequence.current) return;
+      setStatus(next);
       setError("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to load Suite status.");
+      if (request === sequence.current)
+        setError(cause instanceof Error ? cause.message : "Unable to load Suite status.");
     }
   }, []);
   useEffect(() => {
-    let active = true;
-    const load = async () => {
-      try {
-        const value = await getSuiteStatus();
-        if (active) {
-          setStatus(value);
-          setError("");
-        }
-      } catch (cause) {
-        if (active)
-          setError(cause instanceof Error ? cause.message : "Unable to load Suite status.");
-      }
-    };
-    void load();
+    void refresh();
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState === "visible") void refresh();
     }, 15000);
     return () => {
-      active = false;
+      sequence.current++;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [refresh]);
   async function retry(id: string, revision: number) {
+    if (retrying.current) return;
+    const request = ++sequence.current;
+    retrying.current = true;
     setBusy(id);
     try {
       await retrySuiteDeployment(id, revision, csrfToken);
+      if (request !== sequence.current) return;
+      retrying.current = false;
       await refresh();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to retry Suite integration.");
+      if (request === sequence.current)
+        setError(cause instanceof Error ? cause.message : "Unable to retry Suite integration.");
     } finally {
+      retrying.current = false;
       setBusy("");
     }
   }
@@ -60,6 +61,7 @@ export function SuiteSettings({ csrfToken }: { csrfToken: string }) {
         <button
           type="button"
           className={`${app.inspectButton} ${styles.action}`}
+          disabled={busy !== ""}
           onClick={() => {
             void refresh();
           }}

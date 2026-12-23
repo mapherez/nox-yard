@@ -78,7 +78,20 @@ async (page) => {
       return route.fulfill({
         json: {
           fingerprint: String(previews).padStart(64, "0"),
-          order: ["sample-db-1", "sample-web-1"],
+          order: ["db", "web", "worker"],
+          services: [
+            { name: "db", image: "db:v2", current: 1, replicas: 1, start: false },
+            {
+              name: "web",
+              image: "web:v2",
+              imageID: "sha256:" + "a".repeat(64),
+              platform: "linux/amd64",
+              current: 1,
+              replicas: 2,
+              start: true,
+            },
+            { name: "worker", image: "worker:v1", current: 0, replicas: 1, start: true },
+          ],
           items: project.containers.map((item) => ({
             id: item.id,
             name: item.name,
@@ -185,6 +198,14 @@ async (page) => {
         json: {
           items: [
             {
+              kind: "container",
+              id: "a".repeat(64),
+              name: "sample-db-1",
+              action: "remove",
+              status: "removed",
+              reason: "Docker force-removed the container.",
+            },
+            {
               kind: "volume",
               id: "sample_data",
               name: "sample_data",
@@ -222,6 +243,11 @@ async (page) => {
       .evaluate((el) => document.activeElement === el))
   )
     throw Error("update did not receive Cancel focus");
+  const affected = update.getByRole("list", { name: "Affected services" });
+  await affected.getByText("worker · New service").waitFor();
+  await affected.getByText("1 → 2 replicas · Start").waitFor();
+  await affected.getByText("web:v2").waitFor();
+  await affected.getByText(/Keep stopped/).waitFor();
   if (await update.innerText().then((text) => text.includes("private-secret")))
     throw Error("preview leaked environment values");
   for (const width of [1440, 768, 390, 320]) {
@@ -261,6 +287,7 @@ async (page) => {
   await menu.click();
   await drawer.getByRole("button", { name: "Remove project", exact: true }).click();
   const removal = page.getByRole("dialog", { name: "Remove project?", exact: true });
+  await removal.getByText(/force-remove only the confirmed container IDs/).waitFor();
   const volumes = removal.getByRole("checkbox", {
     name: "Delete exclusive project volumes",
     exact: true,
@@ -285,6 +312,7 @@ async (page) => {
   await removal.getByRole("button", { name: "Remove project", exact: true }).click();
   const report = page.getByRole("dialog", { name: "Removal report", exact: true });
   await report.getByText(/Selected resources removed/).waitFor();
+  await report.getByText(/Docker force-removed the container/).waitFor();
   if (removals !== 1 || !lastRemoval.removeVolumes) throw Error("removal choice not submitted");
   await report.getByRole("button", { name: "Close report", exact: true }).click();
   console.log(

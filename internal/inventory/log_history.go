@@ -29,7 +29,7 @@ type logCursor struct {
 }
 
 var ErrLogHistoryInput = errors.New("invalid log history request")
-var ErrLogTimestamps = errors.New("Docker did not provide timestamps; history pagination is unavailable for this stream")
+var ErrLogTimestamps = errors.New("Docker log timestamps are missing or out of order. Reliable history pagination is unavailable for this stream")
 var errLogPageFull = errors.New("log page complete")
 
 func ReadLogPage(ctx context.Context, reader SnapshotLogReader, id string, q LogHistoryQuery) (LogPage, error) {
@@ -79,13 +79,17 @@ func ReadLogPage(ctx context.Context, reader SnapshotLogReader, id string, q Log
 	for key, count := range cursor.Seen {
 		next.Seen[key] = count
 	}
+	boundary, _ := time.Parse(time.RFC3339Nano, cursor.Stamp)
+	var previous time.Time
 	bytes := 8192
 	err = DecodeLogEvents(ctx, stream, func(event LogEvent) error {
-		if event.Timestamp == "" {
+		// Check the lookahead record too. A cursor at a later timestamp
+		// would otherwise exclude it from the next Docker request.
+		stamp, err := time.Parse(time.RFC3339Nano, event.Timestamp)
+		if err != nil || (!previous.IsZero() && stamp.Before(previous)) {
 			return ErrLogTimestamps
 		}
-		stamp, _ := time.Parse(time.RFC3339Nano, event.Timestamp)
-		boundary, _ := time.Parse(time.RFC3339Nano, cursor.Stamp)
+		previous = stamp
 		if cursor.Stamp != "" && stamp.Before(boundary) {
 			return nil
 		}

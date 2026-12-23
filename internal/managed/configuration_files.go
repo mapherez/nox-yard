@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"path"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/mapherez/nox-yard/internal/inventory"
 	"github.com/mapherez/nox-yard/internal/jobs"
 	"github.com/mapherez/nox-yard/internal/store"
+	"github.com/moby/moby/api/types/container"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,6 +28,7 @@ var ErrFilesMissing = errors.New("project Compose files were not found")
 
 // FileSnapshot is private execution data. Only FileConfigurationView is public.
 type FileSnapshot struct {
+	observedLocation  *store.FileConfiguration
 	Name              string
 	Directory         string
 	ComposeFiles      []string
@@ -44,12 +48,14 @@ type ConfigurationFile struct {
 	Missing bool   `json:"missing,omitempty"`
 }
 type ConfigurationVariable struct {
+	Unset   bool   `json:"-"`
 	Name    string `json:"name"`
 	Value   string `json:"value,omitempty"`
 	Service string `json:"service"`
 	Pending bool   `json:"pending"`
 }
 type FileConfigurationView struct {
+	RefreshWarning     string                  `json:"-"`
 	ContextRevision    uint64                  `json:"contextRevision"`
 	InterpolationFiles []string                `json:"interpolationFiles"`
 	Available          bool                    `json:"available"`
@@ -209,6 +215,7 @@ func (m *Manager) readFileSnapshotMode(ctx context.Context, name string, allowIn
 		return snapshot, err
 	}
 	if found {
+		snapshot.observedLocation = &location
 		snapshot.Directory = location.Directory
 		_ = json.Unmarshal([]byte(location.ComposeFiles), &snapshot.ComposeFiles)
 		_ = json.Unmarshal([]byte(location.Context), &snapshot.Context)
@@ -324,19 +331,27 @@ func (m *Manager) readFileSnapshotMode(ctx context.Context, name string, allowIn
 
 // Hydration is transient: persisted managed records contain locations only.
 func (m *Manager) hydrateFileProject(ctx context.Context, project store.ManagedProject) (store.ManagedProject, error) {
+	project, _, err := m.hydrateDeployment(ctx, project)
+	return project, err
+}
+
+func (m *Manager) hydrateDeployment(ctx context.Context, project store.ManagedProject) (store.ManagedProject, ComposeContext, error) {
 	_, found, err := m.data.FileConfiguration(project.Name)
 	if err != nil {
-		return project, err
+		return project, ComposeContext{}, err
 	}
 	if !found {
-		return project, nil
+		return project, ComposeContext{}, nil
 	}
 	snapshot, err := m.readFileSnapshot(ctx, project.Name)
 	if err != nil {
-		return project, err
+		return project, ComposeContext{}, err
 	}
 	if len(snapshot.ComposeFiles) != 1 {
-		return project, fmt.Errorf("%w: edit a multi-file project through its Compose file editors", ErrConflict)
+		return project, ComposeContext{}, fmt.Errorf("%w: edit a multi-file project through its Compose file editors", ErrConflict)
+	}
+	if snapshot.ComposeFiles[0] != "compose.yml" || snapshot.Directory != project.ProjectDir {
+		return project, ComposeContext{}, fmt.Errorf("%w: the saved Compose path differs from the deployment path. Review the project files before syncing", ErrConflict)
 	}
 	project.YAML = snapshot.Files[snapshot.ComposeFiles[0]]
 	project.VariablesJSON = "{}"
@@ -348,7 +363,7 @@ func (m *Manager) hydrateFileProject(ctx context.Context, project store.ManagedP
 	}
 	encoded, _ := json.Marshal(env)
 	project.EnvFilesJSON = string(encoded)
-	return project, nil
+	return project, snapshot.Context, nil
 }
 
 func resolveFileSnapshot(ctx context.Context, snapshot *FileSnapshot) error {
@@ -378,9 +393,9 @@ for file do
  if [ -f "/tmp/config/old/$file" ]; then cmp -s "$host/$file" "/tmp/config/old/$file" || exit 73
  else [ ! -e "$host/$file" ] || exit 73; fi
 done
-chown "$owner" "$host"
 for file do
  if [ -f "/tmp/config/new/$file" ]; then
+  if [ -f "/tmp/config/old/$file" ] && cmp -s "/tmp/config/old/$file" "/tmp/config/new/$file"; then continue; fi
   directory="$host/$(dirname "$file")"; mkdir -p "$directory"
   p="$directory"; while [ "$p" != "$host" ]; do if [ "$(stat -c %u "$p")" = 0 ]; then chown "$owner" "$p"; fi; p=$(dirname "$p"); done
   temporary=$(mktemp "$directory/.nox-config-XXXXXX")
@@ -452,7 +467,21 @@ func (m *Manager) Configuration(ctx context.Context, name string) (FileConfigura
 	if err != nil {
 		return view, err
 	}
-	view.Available = true
+	runtime, err := m.runtime(ctx, name)
+	if err != nil {
+		return view, err
+	}
+	if err := m.data.ObserveFileConfiguration(snapshot.observedLocation, configurationLocation(snapshot)); err != nil {
+		if errors.Is(err, store.ErrJobChanged) {
+			return view, fmt.Errorf("%w: configuration changed during discovery; reload the project", ErrConflict)
+		}
+		return view, err
+	}
+	return configurationView(snapshot, runtime), nil
+}
+
+func configurationView(snapshot FileSnapshot, runtime []container.InspectResponse) FileConfigurationView {
+	view := FileConfigurationView{State: "ready", Available: true, Files: []ConfigurationFile{}, Variables: []ConfigurationVariable{}}
 	view.Directory = snapshot.Directory
 	view.Fingerprint = snapshot.Fingerprint
 	view.ContextRevision = snapshot.Context.Revision
@@ -477,33 +506,34 @@ func (m *Manager) Configuration(ctx context.Context, name string) (FileConfigura
 			view.Files = append(view.Files, ConfigurationFile{Path: file, Compose: true, Missing: true})
 		}
 	}
-	decoded, _ := decodedComposeModel(snapshot.Resolved)
-	var model composeModel
-	_ = json.Unmarshal(decoded, &model)
-	runtime, err := m.runtime(ctx, name)
-	if err != nil {
-		return view, err
-	}
-	actual := map[string]map[string]string{}
+	model := filePreview(snapshot).model
+	actual := map[string][]map[string]string{}
 	for _, item := range runtime {
 		if item.Config == nil {
 			continue
 		}
 		service := item.Config.Labels["com.docker.compose.service"]
-		actual[service] = map[string]string{}
+		values := map[string]string{}
 		for _, env := range item.Config.Env {
-			k, v, _ := strings.Cut(env, "=")
-			actual[service][k] = v
+			key, value, _ := strings.Cut(env, "=")
+			values[key] = value
 		}
+		actual[service] = append(actual[service], values)
 	}
 	for service, definition := range model.Services {
 		for key, value := range definition.Environment {
-			v := ""
+			variable := ConfigurationVariable{Name: key, Service: service, Unset: value == nil, Pending: len(actual[service]) == 0}
 			if value != nil {
-				v = *value
+				variable.Value = *value
 			}
-			runningValue, present := actual[service][key]
-			view.Variables = append(view.Variables, ConfigurationVariable{key, v, service, !present || runningValue != v})
+			for _, replica := range actual[service] {
+				current, present := replica[key]
+				if present != (value != nil) || current != variable.Value {
+					variable.Pending = true
+					break
+				}
+			}
+			view.Variables = append(view.Variables, variable)
 		}
 	}
 	sort.Slice(view.Variables, func(i, j int) bool {
@@ -513,12 +543,21 @@ func (m *Manager) Configuration(ctx context.Context, name string) (FileConfigura
 		}
 		return a.Service < b.Service
 	})
-	// Persist only the discovered location, so stdin-generated Compose labels
-	// after recreation do not lose the original filenames.
-	if err := m.data.SetFileConfiguration(configurationLocation(snapshot)); err != nil {
-		return view, err
+	return view
+}
+
+// A committed change remains successful even if a subsequent Docker read fails.
+// Preserve the committed version and ask the client to retry only the read.
+func (m *Manager) configurationAfterCommit(ctx context.Context, snapshot FileSnapshot) FileConfigurationView {
+	view, err := m.Configuration(ctx, snapshot.Name)
+	if err == nil && view.Available {
+		return view
 	}
-	return view, nil
+	snapshot.Problem = ""
+	snapshot.Fingerprint = fileFingerprint(snapshot)
+	view = configurationView(snapshot, nil)
+	view.RefreshWarning = "Configuration saved. Reload files to refresh the current configuration and container status."
+	return view
 }
 
 func (m *Manager) SaveConfiguration(ctx context.Context, name string, input ConfigurationEdit) (FileConfigurationView, error) {
@@ -542,11 +581,25 @@ func (m *Manager) saveConfiguration(ctx context.Context, name string, input Conf
 	if before.Fingerprint != input.Fingerprint {
 		return FileConfigurationView{}, fmt.Errorf("%w: configuration changed; reload before saving", ErrConflict)
 	}
-	after := before
-	after.Files = map[string]string{}
-	for file, content := range before.Files {
-		after.Files[file] = content
+	after, err := prepareConfigurationEdit(ctx, &before, input)
+	if err != nil {
+		return FileConfigurationView{}, err
 	}
+	if err := m.commitConfigurationEdit(ctx, before, after); err != nil {
+		return FileConfigurationView{}, err
+	}
+	if m.changes != nil {
+		m.changes.Notify(inventory.Change{Inventory: true})
+	}
+	return m.configurationAfterCommit(ctx, after), nil
+}
+
+// Validate the complete result before writing a service-scoped change. If a
+// dotenv assignment is shared, use a literal override on the selected service.
+func prepareConfigurationEdit(ctx context.Context, before *FileSnapshot, input ConfigurationEdit) (FileSnapshot, error) {
+	after := *before
+	after.Files = maps.Clone(before.Files)
+	after.Problem = ""
 	if input.InterpolationFiles != nil {
 		after.Context.EnvFiles = input.InterpolationFiles
 	}
@@ -557,47 +610,73 @@ func (m *Manager) saveConfiguration(ctx context.Context, name string, input Conf
 	if input.Profiles == nil && input.InterpolationFiles == nil {
 		if input.Variable != "" {
 			if err := editConfigurationVariable(&after, input.Service, input.Variable, input.Content); err != nil {
-				return FileConfigurationView{}, err
+				return after, err
 			}
 		} else {
 			if _, found := after.Files[input.Path]; !found && !slices.Contains(after.ComposeFiles, input.Path) {
-				return FileConfigurationView{}, ErrInvalidSource
+				return after, ErrInvalidSource
 			}
 			after.Files[input.Path] = input.Content
 		}
 	}
-	// Capture newly referenced local dependencies in the same snapshot.
+	// Only discovered dependencies existed before the edit. A file supplied
+	// by the user must still be absent when the helper checks the host.
+	edited := maps.Clone(after.Files)
 	if err := snapshotDependencies(ctx, &after, true); err != nil {
-		return FileConfigurationView{}, err
+		return after, err
 	}
 	for file, content := range after.Files {
-		if _, exists := before.Files[file]; !exists {
+		if _, supplied := edited[file]; !supplied {
 			before.Files[file] = content
 		}
 	}
-
-	if err := resolveFileSnapshot(ctx, &after); err != nil {
-		return FileConfigurationView{}, err
-	}
-	if input.Variable != "" {
-		definition := filePreview(after).model.Services[input.Service]
-		value := definition.Environment[input.Variable]
-		if value == nil || *value != input.Content {
-			return FileConfigurationView{}, fmt.Errorf("%w: this variable definition could not preserve the requested value; edit its file directly", ErrInvalidSource)
+	err := resolveFileSnapshot(ctx, &after)
+	if input.Variable != "" && (err != nil || !isolatedVariableEdit(*before, after, input)) {
+		after.Files = maps.Clone(before.Files)
+		if err := writeServiceVariable(&after, input.Service, input.Variable, input.Content, true); err != nil {
+			return after, err
 		}
+		if err := resolveFileSnapshot(ctx, &after); err != nil {
+			return after, err
+		}
+		if !isolatedVariableEdit(*before, after, input) {
+			return after, fmt.Errorf("%w: this edit would change other settings; review the source files", ErrInvalidSource)
+		}
+	} else if err != nil {
+		return after, err
 	}
 	after.Context.Revision++
 	after.Fingerprint = fileFingerprint(after)
-	if err := m.commitConfigurationEdit(ctx, before, after); err != nil {
-		return FileConfigurationView{}, err
+	return after, nil
+}
+
+func isolatedVariableEdit(before, after FileSnapshot, input ConfigurationEdit) bool {
+	value := filePreview(after).model.Services[input.Service].Environment[input.Variable]
+	if value == nil || *value != input.Content || !slices.Equal(before.ActiveServices, after.ActiveServices) {
+		return false
 	}
-	if m.changes != nil {
-		m.changes.Notify(inventory.Change{Inventory: true})
+	withoutVariable := func(s FileSnapshot) map[string]any {
+		var model map[string]any
+		if json.Unmarshal(s.Resolved, &model) != nil {
+			return nil
+		}
+		services, _ := model["services"].(map[string]any)
+		service, _ := services[input.Service].(map[string]any)
+		env, _ := service["environment"].(map[string]any)
+		delete(env, input.Variable)
+		if len(env) == 0 {
+			delete(service, "environment")
+		}
+		return model
 	}
-	return m.Configuration(ctx, name)
+	return reflect.DeepEqual(withoutVariable(before), withoutVariable(after))
 }
 
 func editConfigurationVariable(snapshot *FileSnapshot, service, name, value string) error {
+	return writeServiceVariable(snapshot, service, name, value, false)
+}
+
+func writeServiceVariable(snapshot *FileSnapshot, service, name, value string, localOnly bool) error {
 	if !variableNamePattern.MatchString(name) {
 		return ErrInvalidSource
 	}
@@ -633,14 +712,14 @@ func editConfigurationVariable(snapshot *FileSnapshot, service, name, value stri
 			}
 			*env = *next
 		}
-		if existing := yamlMappingValue(env, name); existing != nil && existing.Kind == yaml.ScalarNode {
+		if existing := yamlMappingValue(env, name); !localOnly && existing != nil && existing.Kind == yaml.ScalarNode {
 			matches := interpolationPattern.FindStringSubmatch(existing.Value)
 			if len(matches) > 1 && matches[0] == existing.Value {
 				snapshot.Files[".env"] = setDotenvValue(snapshot.Files[".env"], matches[1], value)
 				return nil
 			}
 		}
-		if yamlMappingValue(env, name) == nil && !inherited {
+		if !localOnly && yamlMappingValue(env, name) == nil && !inherited {
 			var raw any
 			if files := yamlMappingValue(definition, "env_file"); files != nil && files.Decode(&raw) == nil {
 				paths := []string{}

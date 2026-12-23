@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,16 +63,28 @@ func configureLoginFixture(t *testing.T, data *store.Store, api *Server, origin 
 	t.Cleanup(func() { loginFixtures.Delete(api) })
 }
 func TestNoXLoginRealOIDCRoundTripAndPersistence(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { loginRoundTrip(t, false) })
+	t.Run("proxy", func(t *testing.T) { loginRoundTrip(t, true) })
+}
+
+func loginRoundTrip(t *testing.T, behindProxy bool) {
 	dataDir := t.TempDir()
-	data, api := newTestServer(t, dataDir, "")
+	yard := httptest.NewUnstartedServer(nil)
+	origin := "http://" + yard.Listener.Addr().String()
+	data, api := newTestServer(t, dataDir, origin)
 	defer data.Close()
-	yard := httptest.NewServer(api.Handler())
-	defer yard.Close()
-	cfg, _, _ := data.NoXLoginConfiguration()
-	cfg.Origin = yard.URL
-	if err := data.SaveNoXLoginConfiguration(cfg); err != nil {
-		t.Fatal(err)
+	yard.Config.Handler = api.Handler()
+	if behindProxy {
+		upstream := httptest.NewServer(api.Handler())
+		defer upstream.Close()
+		target, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		yard.Config.Handler = httputil.NewSingleHostReverseProxy(target)
 	}
+	yard.Start()
+	defer yard.Close()
 	provider := loginFixtures.Load(api)
 	issuer := httptest.NewServer(provider.Handler())
 	defer issuer.Close()
@@ -108,8 +121,31 @@ func TestNoXLoginRealOIDCRoundTripAndPersistence(t *testing.T) {
 	var session bootstrapResponse
 	err = json.NewDecoder(response.Body).Decode(&session)
 	response.Body.Close()
-	if err != nil || !session.Authenticated || session.Username != "owner@example.test" || session.CSRFToken == "" {
+	if err != nil || !session.Authenticated || session.Username != "owner@example.test" || session.CSRFToken == "" || session.SessionExpiresAt <= time.Now().Unix() {
 		t.Fatal("missing NoX identity", err, session)
+	}
+	// The same public address must work for a session write after login,
+	// even when a proxy connects to Yard on a different internal port.
+	if err := data.InitializeMachine(store.MachineNetwork{Yard: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 9012}, MCP: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 8096}}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := data.MachineSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.AutoApply = true
+	body, _ := json.Marshal(settings)
+	change, _ := http.NewRequest("PUT", yard.URL+"/api/machine", strings.NewReader(string(body)))
+	change.Header.Set("Content-Type", "application/json")
+	change.Header.Set("Origin", yard.URL)
+	change.Header.Set("X-CSRF-Token", session.CSRFToken)
+	saved, err := browser.Do(change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.Body.Close()
+	if saved.StatusCode != http.StatusOK {
+		t.Fatal("write from final origin", saved.StatusCode)
 	}
 	initial := provider.Checks()
 	response, err = browser.Get(yard.URL + "/api/bootstrap")

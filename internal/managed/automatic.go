@@ -55,7 +55,7 @@ func (m *Manager) AssessAutomatic(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	snapshot, err := m.snapshotDeployment(ctx, project, runtime)
+	snapshot, err := m.snapshotDeployment(ctx, project, runtime, ComposeContext{})
 	if err != nil {
 		return err
 	}

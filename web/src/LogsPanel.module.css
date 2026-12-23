@@ -9,6 +9,7 @@
   flex: none;
 }
 .panel .output {
+  overflow-anchor: none;
   flex: 1;
   block-size: auto;
   min-block-size: 8rem;

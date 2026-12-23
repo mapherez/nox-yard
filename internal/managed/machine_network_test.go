@@ -1,6 +1,7 @@
 package managed
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -43,5 +44,52 @@ func TestNetworkPreparationRejectsAmbiguousPortMerges(t *testing.T) {
 	network := store.MachineNetwork{Yard: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 8095}, MCP: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 8096}}
 	if _, err := prepareNetworkFiles(before, network); err == nil {
 		t.Fatal("ambiguous merge accepted")
+	}
+}
+
+func TestNetworkChangeProtectsEnrolledOrigin(t *testing.T) {
+	requireCompose(t)
+	m := creationFixture(t)
+	shipped, err := os.ReadFile("../../compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := store.NetworkEndpoint{Bind: "127.0.0.1", Port: 8095}
+	requested := store.MachineNetwork{Yard: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 9012}, MCP: store.NetworkEndpoint{Bind: "127.0.0.1", Port: 8096}}
+	for _, origin := range []string{"http://127.0.0.1:8095", "https://yard.example.test"} {
+		t.Run(origin, func(t *testing.T) {
+			if err := m.data.SaveNoXLoginConfiguration(store.NoXLoginConfig{Origin: origin}); err != nil {
+				t.Fatal(err)
+			}
+			before := FileSnapshot{Name: "nox-yard", Directory: "/srv/yard", ComposeFiles: []string{"compose.yaml"}, Files: map[string]string{"compose.yaml": string(shipped), ".env": "NOX_PUBLIC_URL=" + origin + "\nNOX_AUTH_PUBLIC_URL=https://auth.example.test\n"}}
+			after, err := prepareNetworkFiles(before, requested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := resolveFileSnapshot(t.Context(), &after); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.checkNetworkOrigin(current, requested.Yard, after, ""); err == nil || !strings.Contains(err.Error(), "auth-setup") {
+				t.Fatal("web port changed without a decision on the login URL", err)
+			}
+			if err := m.checkNetworkOrigin(current, requested.Yard, after, "http://127.0.0.1:9012"); err == nil {
+				t.Fatal("accepted a different public origin without registration")
+			}
+			if err := m.checkNetworkOrigin(current, current, after, ""); err != nil {
+				t.Fatal("MCP-only change required an unrelated confirmation", err)
+			}
+			if strings.HasPrefix(origin, "https://") {
+				if err := m.checkNetworkOrigin(current, requested.Yard, after, origin); err != nil {
+					t.Fatal("unchanged proxy URL blocked", err)
+				}
+			}
+			after.Files[".env"] = strings.Replace(after.Files[".env"], origin, "https://moved.example.test", 1)
+			if err := resolveFileSnapshot(t.Context(), &after); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.checkNetworkOrigin(current, requested.Yard, after, origin); err == nil {
+				t.Fatal("candidate URL differs from enrollment")
+			}
+		})
 	}
 }

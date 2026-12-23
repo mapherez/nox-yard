@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path"
@@ -19,10 +20,18 @@ func projectFiles(project store.ManagedProject) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	files := map[string]string{"compose.yml": project.YAML}
-	for name, value := range materializedEnvironment(variables, env) {
-		files[name] = value
+	return deploymentFiles(project.YAML, variables, env)
+}
+
+// Resolve and publish exactly the same primary document and dependency paths.
+func deploymentFiles(source string, variables, dependencies map[string]string) (map[string]string, error) {
+	files := materializedEnvironment(variables, dependencies)
+	for name := range files {
+		if !safeProjectFile(name) || name == "compose.yml" || strings.HasPrefix(name, "compose.yml/") {
+			return nil, fmt.Errorf("%w: dependencies must use unique project-relative paths outside the reserved compose.yml path", ErrInvalidSource)
+		}
 	}
+	files["compose.yml"] = source
 	return files, nil
 }
 
@@ -53,19 +62,6 @@ func materializedEnvironment(variables, files map[string]string) map[string]stri
 }
 
 func dotenvLiteral(value string) string { return strconv.Quote(strings.ReplaceAll(value, "$", "$$")) }
-
-func writeProjectVariables(ctx context.Context, project store.ManagedProject) error {
-	variables, env, err := projectEnvironment(project)
-	if err != nil || len(variables) == 0 {
-		return err
-	}
-	before := FileSnapshot{Directory: project.ProjectDir, Files: map[string]string{}}
-	if content, exists := env[".env"]; exists {
-		before.Files[".env"] = content
-	}
-	after := FileSnapshot{Directory: project.ProjectDir, Files: map[string]string{".env": materializedEnvironment(variables, env)[".env"]}}
-	return saveConfigurationFiles(ctx, before, after)
-}
 
 // The private job payload is the durable file journal. Each rename is atomic;
 // a crash between renames retains the reservation for explicit recovery. No
@@ -116,6 +112,7 @@ version=new
 if [ "$mode" = restore ]; then version=old; fi
 for file do
   if [ -f "/tmp/journal/$version/$file" ]; then
+    if [ -f "$host/$file" ] && cmp -s "$host/$file" "/tmp/journal/$version/$file"; then continue; fi
     mkdir -p "$host/$(dirname "$file")"
     parent="$host/$(dirname "$file")"
     while [ "$parent" != "$host" ]; do
@@ -222,8 +219,18 @@ func runResolvedCompose(ctx context.Context, name, directory, definition string,
 	commandArgs = append(commandArgs, args...)
 	command := exec.CommandContext(ctx, "docker", commandArgs...)
 	command.Stdin = strings.NewReader(definition)
+	return executeComposeHelper(ctx, command)
+}
+
+func executeComposeHelper(ctx context.Context, command *exec.Cmd) error {
 	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s", safeDockerFailure(string(output)))
+		// Preserve cancellation for recovery classification without exposing
+		// the raw Compose output. A failure to start never ran the helper.
+		failure := errors.New(safeDockerFailure(string(output)))
+		if command.Process == nil {
+			return failure
+		}
+		return errors.Join(failure, ctx.Err())
 	}
 	return nil
 }

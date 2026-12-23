@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
 import {
   loadDockerLogHistory,
   type DockerLogPage,
@@ -11,32 +11,9 @@ import {
   type Project,
 } from "./api";
 import styles from "./App.module.css";
+import { MissingContainer } from "./MissingContainer";
 import logStyles from "./LogsPanel.module.css";
-type LogLine = DockerLogEvent;
-const MAX_VISIBLE_LOG_BYTES = 8 * 1024 * 1024;
-const logSizes = new WeakMap<LogLine, number>();
-function logSize(line: LogLine) {
-  let bytes = logSizes.get(line);
-  if (bytes === undefined) {
-    bytes = Math.max(line.text.length * 2, new TextEncoder().encode(line.text).byteLength) + 128;
-    logSizes.set(line, bytes);
-  }
-  return bytes;
-}
-function boundedLogWindow(lines: LogLine[]): LogLine[] {
-  let bytes = 0,
-    start = lines.length;
-  while (start > 0) {
-    const size = logSize(lines[start - 1]);
-    if (bytes + size > MAX_VISIBLE_LOG_BYTES) break;
-    bytes += size;
-    start--;
-  }
-  return lines.slice(start);
-}
-function logText(lines: LogLine[]) {
-  return lines.map((line) => line.text + (line.lineEnd === false ? "" : "\n")).join("");
-}
+import { emptyLogs, logRows, logSearch, logText, logWindow } from "./logWindow";
 type LogStatus = "connecting" | "live" | "reconnecting" | "ended" | "paused" | "error";
 
 export function LogsPanel({
@@ -53,7 +30,7 @@ export function LogsPanel({
   const [selectedID, setSelectedID] = useState(
     preferredContainerID || project.containers[0]?.id || "",
   );
-  const [lines, setLines] = useState<LogLine[]>([]);
+  const [lines, setLines] = useState(emptyLogs);
   const [status, setStatus] = useState<LogStatus>("connecting");
   const [error, setError] = useState("");
   const [historyMode, setHistoryMode] = useState(false);
@@ -63,6 +40,7 @@ export function LogsPanel({
   const [historySince, setHistorySince] = useState("");
   const [historyUntil, setHistoryUntil] = useState("");
   const [historyCursors, setHistoryCursors] = useState<string[]>([]);
+  const liveFollow = useRef(true);
   const historyRequest = useRef<AbortController | null>(null);
   const historyVersion = useRef(0);
   const historyBounds = useRef<{ since?: string; until?: string }>({});
@@ -70,8 +48,7 @@ export function LogsPanel({
   const [visible, setVisible] = useState(document.visibilityState === "visible");
   const [followOutput, setFollowOutput] = useState(true);
   const outputRef = useRef<HTMLPreElement>(null);
-  const container =
-    project.containers.find((item) => item.id === selectedID) || project.containers[0];
+  const container = project.containers.find((item) => item.id === selectedID);
   const [query, setQuery] = useState("");
   const [activeMatch, setActiveMatch] = useState(0);
   const [exportStatus, setExportStatus] = useState<LogExportStatus | null>(null);
@@ -113,41 +90,54 @@ export function LogsPanel({
     }
   }, [snapshot]);
 
-  const matches = useMemo(() => {
-    let count = 0;
-    let limited = false;
-    const expression = query
-      ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu")
-      : null;
-    const rendered = lines.map((line) => {
-      const parts: { text: string; match?: number }[] = [];
-      let offset = 0;
-      if (expression) {
-        for (const match of line.text.matchAll(expression)) {
-          const start = match.index;
-          if (count >= 2000) {
-            limited = true;
-            break;
-          }
-          parts.push({ text: line.text.slice(offset, start) }, { text: match[0], match: count++ });
-          offset = start + match[0].length;
-        }
-      }
-      parts.push({ text: line.text.slice(offset) });
-      return { ...line, parts };
-    });
-    return { rendered, count, limited };
-  }, [lines, query]);
-
+  const searchLogs = useMemo(() => logSearch(query), [query]);
+  const matches = useMemo(() => searchLogs(lines), [searchLogs, lines]);
+  const [viewport, setViewport] = useState({ top: 0, size: 50, height: 19 });
+  function measure(output: HTMLPreElement) {
+    const height = Number.parseFloat(getComputedStyle(output).lineHeight);
+    const top = Math.max(0, Math.floor(output.scrollTop / height));
+    const size = Math.ceil(output.clientHeight / height);
+    setViewport((old) =>
+      old.top === top && old.size === size && old.height === height ? old : { top, size, height },
+    );
+  }
+  useLayoutEffect(() => {
+    const output = outputRef.current;
+    if (!output) return;
+    const observer = new ResizeObserver(() => measure(output));
+    observer.observe(output);
+    measure(output);
+    return () => observer.disconnect();
+  }, [container?.id]);
+  // The unwrapped, fixed-height log rows share the pre's computed line height.
+  const virtual = lines.length > 200;
+  const first = virtual
+    ? Math.max(
+        0,
+        (followOutput
+          ? lines.length - viewport.size
+          : Math.min(viewport.top, lines.length - viewport.size)) - 24,
+      )
+    : 0;
+  const last = virtual ? Math.min(lines.length, first + viewport.size + 48) : lines.length;
+  const rendered = logRows(lines, matches, first, last);
+  const targetRow = matches.rows[activeMatch];
   useEffect(() => {
     setActiveMatch((current) => Math.max(0, Math.min(current, matches.count - 1)));
   }, [matches.count]);
-  useEffect(() => {
-    if (query)
-      outputRef.current
-        ?.querySelector(`[data-log-match="${activeMatch}"]`)
-        ?.scrollIntoView({ block: "center", inline: "nearest" });
-  }, [query, activeMatch]);
+  useLayoutEffect(() => {
+    const output = outputRef.current;
+    if (!query || !output || targetRow === undefined) return;
+    const height = Number.parseFloat(getComputedStyle(output).lineHeight);
+    output.scrollTop = targetRow * height - output.clientHeight / 2;
+    measure(output);
+    const frame = requestAnimationFrame(() =>
+      output
+        .querySelector(`[data-log-match="${activeMatch}"]`)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [query, activeMatch, targetRow]);
 
   function search(value: string) {
     setQuery(value);
@@ -187,12 +177,21 @@ export function LogsPanel({
       setStatus("paused");
       return;
     }
-    setLines([]);
+    setLines(emptyLogs);
     setError("");
     setStatus("connecting");
     const source = new EventSource(containerLogsURL(container.id));
+    let buffer = logWindow();
+    let frame = 0;
+    function publish() {
+      frame = 0;
+      setLines(buffer.snapshot());
+    }
     source.onopen = () => {
-      setLines([]);
+      cancelAnimationFrame(frame);
+      frame = 0;
+      buffer = logWindow();
+      setLines(emptyLogs);
       setStatus("live");
       setError("");
     };
@@ -208,7 +207,8 @@ export function LogsPanel({
           (line.stream !== "stdout" && line.stream !== "stderr" && line.stream !== "combined")
         )
           return;
-        setLines((current) => boundedLogWindow([...current, line as LogLine]));
+        buffer.append(line as DockerLogEvent);
+        if (!frame) frame = requestAnimationFrame(publish);
       } catch {
         /* Ignore a malformed event and keep the stream open. */
       }
@@ -227,17 +227,26 @@ export function LogsPanel({
       notifySessionExpired();
     });
     source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) {
-        setStatus("reconnecting");
-        setError("Cannot connect to logs. Check Docker access or the container's logging driver.");
-      }
+      const closed = source.readyState === EventSource.CLOSED;
+      setStatus(closed ? "error" : "reconnecting");
+      setError(
+        closed
+          ? "Cannot open the log stream. Check the container and reconnect."
+          : "Cannot connect to logs. Check Docker access or the container's logging driver.",
+      );
     };
-    return () => source.close();
+    return () => {
+      cancelAnimationFrame(frame);
+      source.onerror = null;
+      source.close();
+    };
   }, [container?.id, retryKey, visible, historyMode]);
 
-  useEffect(() => {
-    if (followOutput && outputRef.current)
-      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+  useLayoutEffect(() => {
+    const output = outputRef.current;
+    if (!output) return;
+    if (followOutput) output.scrollTop = output.scrollHeight;
+    measure(output);
   }, [lines, followOutput]);
 
   const statusLabels: Record<LogStatus, string> = {
@@ -257,6 +266,8 @@ export function LogsPanel({
     setHistoryPage(null);
     setHistoryCursors([]);
     historyBounds.current = {};
+    setFollowOutput(liveFollow.current);
+    setSnapshot(null);
     return () => {
       historyRequest.current?.abort();
       historyVersion.current++;
@@ -268,6 +279,13 @@ export function LogsPanel({
     const abort = new AbortController();
     historyRequest.current = abort;
     const version = ++historyVersion.current;
+    if (!historyMode) liveFollow.current = followOutput;
+    if (reset) {
+      setLines(emptyLogs);
+      setHistoryPage(null);
+      setHistoryCursors([]);
+      historyBounds.current = {};
+    }
     setHistoryMode(true);
     setHistoryBusy(true);
     setError("");
@@ -287,10 +305,12 @@ export function LogsPanel({
           if (historyUntil) until = new Date(historyUntil).toISOString();
         }
       }
-      historyBounds.current = { since, until };
       const page = await loadDockerLogHistory(container.id, { since, until, cursor }, abort.signal);
       if (version !== historyVersion.current) return;
-      setLines(boundedLogWindow(page.lines));
+      const buffer = logWindow();
+      for (const line of page.lines) buffer.append(line);
+      historyBounds.current = { since, until };
+      setLines(buffer.snapshot());
       setHistoryPage(page);
       setHistoryCursors(stack);
     } catch (cause) {
@@ -301,7 +321,15 @@ export function LogsPanel({
     }
   }
   if (!container)
-    return <p className={styles.detailSummary}>No containers are available for logs.</p>;
+    return (
+      <MissingContainer
+        project={project}
+        onSelect={(id) => {
+          setSelectedID(id);
+          onSelectContainer(id);
+        }}
+      />
+    );
 
   return (
     <section className={logStyles.panel} aria-label="Container logs">
@@ -328,15 +356,17 @@ export function LogsPanel({
             {container.service || container.name}
           </strong>
         )}
-        <button
-          type="button"
-          className={`${styles.inspectButton} ${styles.iconAction}`}
-          aria-label="Reconnect logs"
-          title="Reconnect logs"
-          onClick={() => setRetryKey((key) => key + 1)}
-        >
-          <i className="ph-bold ph-arrows-clockwise" aria-hidden="true" />
-        </button>
+        {!historyMode && (
+          <button
+            type="button"
+            className={`${styles.inspectButton} ${styles.iconAction}`}
+            aria-label="Reconnect logs"
+            title="Reconnect logs"
+            onClick={() => setRetryKey((key) => key + 1)}
+          >
+            <i className="ph-bold ph-arrows-clockwise" aria-hidden="true" />
+          </button>
+        )}
       </div>
       <div className={logStyles.historyControls} aria-label="Docker log history">
         <label>
@@ -358,6 +388,7 @@ export function LogsPanel({
               From
               <input
                 type="datetime-local"
+                disabled={historyBusy}
                 value={historySince}
                 onChange={(event) => setHistorySince(event.target.value)}
               />
@@ -366,6 +397,7 @@ export function LogsPanel({
               Until
               <input
                 type="datetime-local"
+                disabled={historyBusy}
                 value={historyUntil}
                 onChange={(event) => setHistoryUntil(event.target.value)}
               />
@@ -389,6 +421,8 @@ export function LogsPanel({
             onClick={() => {
               historyRequest.current?.abort();
               historyVersion.current++;
+              setFollowOutput(liveFollow.current);
+              setLines(emptyLogs);
               setHistoryMode(false);
               setHistoryBusy(false);
               setHistoryPage(null);
@@ -432,7 +466,7 @@ export function LogsPanel({
           {historyPage && !historyPage.next && <span>End of available history</span>}
         </div>
       )}
-      {lines.some((line) => line.continuation || line.lineEnd === false) && (
+      {lines.fragmented && (
         <p className={logStyles.exportHint}>
           Long lines use transport fragments. They are joined without added line breaks; this page
           may begin or end within a line.
@@ -510,14 +544,19 @@ export function LogsPanel({
         data-drawer-swipe-ignore
         onScroll={(event) => {
           const output = event.currentTarget;
-          if (!query)
+          measure(output);
+          if (!query && !historyMode)
             setFollowOutput(output.scrollHeight - output.scrollTop - output.clientHeight < 32);
         }}
       >
+        {first > 0 && (
+          <span aria-hidden="true" style={{ display: "block", height: first * viewport.height }} />
+        )}
         {lines.length
-          ? matches.rendered.map((line, index) => (
+          ? rendered.map((line) => (
               <span
-                key={index}
+                key={line.index}
+                data-log-row={line.index}
                 className={line.stream === "stderr" ? styles.logErrorLine : undefined}
               >
                 {line.parts.map((part, index) =>
@@ -539,11 +578,18 @@ export function LogsPanel({
           : status === "ended" || historyMode
             ? "No recent logs.\n"
             : "Waiting for log output…\n"}
+        {last < lines.length && (
+          <span
+            aria-hidden="true"
+            style={{ display: "block", height: (lines.length - last) * viewport.height }}
+          />
+        )}
       </pre>
       <label className={styles.followOutput}>
         <input
           type="checkbox"
           checked={followOutput}
+          disabled={historyMode}
           onChange={(event) => setFollowOutput(event.target.checked)}
         />{" "}
         Follow output
@@ -564,7 +610,7 @@ export function LogsPanel({
           ref={exportButton}
           type="button"
           className={styles.inspectButton}
-          disabled={!lines.length || !exportStatus?.available}
+          disabled={historyBusy || !lines.length || !exportStatus?.available}
           onClick={() => {
             setExportError("");
             setSnapshot({

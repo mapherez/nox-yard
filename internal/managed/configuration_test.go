@@ -57,21 +57,32 @@ func TestDeploymentFilesDockerOwnership(t *testing.T) {
 		t.Fatalf("host ownership not preserved: %s", owners)
 	}
 	docker("run", "--rm", "--user", "1001:1001", "--mount", mount, "--entrypoint", "sh", image, "-c", "test -w /fixture/project/compose.yml && test -w /fixture/project/.env && test -w /fixture/project/config/app.env")
-	// Adoption creates only reviewed missing files, then persists interpolation
-	// overrides within that same operation, without a conversion pass afterward.
+	// A settings-only save still checks host data, but leaves every inode intact.
+	unchanged, err := projectFiles(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := FileSnapshot{Directory: project.ProjectDir, Files: unchanged}
+	stat := func() string {
+		return docker("run", "--rm", "--mount", mount, "--entrypoint", "stat", image, "-c", "%i:%u:%g:%a:%Y", "/fixture/project/compose.yml", "/fixture/project/.env", "/fixture/project/config/app.env")
+	}
+	before := stat()
+	if err := saveConfigurationFiles(ctx, snapshot, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if before != stat() {
+		t.Fatal("unchanged files were rewritten")
+	}
+	// Adoption compares the final bytes and creates only missing files.
 	docker("run", "--rm", "--mount", mount, "--entrypoint", "sh", image, "-c", "mkdir /fixture/adopt; chown 1001:1001 /fixture/adopt")
 	project.ProjectDir = path.Join(base, "adopt")
 	env := map[string]string{".env": "TOKEN=old\nOTHER=keep\n", "config/app.env": "SERVICE=value\n"}
-	encoded, _ := json.Marshal(env)
-	project.EnvFilesJSON = string(encoded)
+	env = materializedEnvironment(map[string]string{"TOKEN": "literal$value"}, env)
 	identity, err := adoptionFiles(ctx, project.ProjectDir, project.YAML, env, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := adoptionFiles(ctx, project.ProjectDir, project.YAML, env, identity, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeProjectVariables(ctx, project); err != nil {
 		t.Fatal(err)
 	}
 	got := docker("run", "--rm", "--user", "1001:1001", "--mount", mount, "--entrypoint", "cat", image, "/fixture/adopt/.env")

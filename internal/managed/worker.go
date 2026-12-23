@@ -74,7 +74,13 @@ func (m *Manager) enqueue(ctx context.Context, project store.ManagedProject, ope
 			return store.Job{}, ErrConflict
 		}
 	}
-	if err := m.data.CreateJob(job); err != nil {
+	initial := operation == "new" || operation == "copy"
+	if initial {
+		err = m.data.CreateInitialJob(job, project)
+	} else {
+		err = m.data.CreateJob(job)
+	}
+	if err != nil {
 		return store.ManagedJob{}, err
 	}
 	if m.changes != nil {
@@ -85,17 +91,18 @@ func (m *Manager) enqueue(ctx context.Context, project store.ManagedProject, ope
 		current, _, err := m.data.Job(job.ID)
 		return current, err
 	}
-	if operation == "new" || operation == "copy" {
-		if err := m.data.SaveManagedProject(project); err != nil {
-			_ = m.data.FinishJob(job.ID, job.Owner, "failed", "failed", "Project configuration could not be saved.", "")
-			return store.ManagedJob{}, err
-		}
-	}
 	if err := m.launch(ctx, m.data, job, "managed-worker"); err != nil {
 		// A transport timeout can happen after Docker created or started the worker.
 		// Preserve ownership for observation instead of allowing a duplicate launch.
 		if !errors.Is(err, jobs.ErrLaunchUncertain) {
-			_ = m.data.FinishJob(job.ID, job.Owner, "failed", "failed", "Independent worker could not be launched. Check the Yard state/socket mounts.", "")
+			message := "Independent worker could not be launched. Check the Yard state/socket mounts."
+			if initial {
+				if err := m.data.FailInitialLaunch(job, project, message); err != nil {
+					return store.ManagedJob{}, err
+				}
+			} else if err := m.data.FinishJob(job.ID, job.Owner, "failed", "failed", message, ""); err != nil {
+				return store.ManagedJob{}, err
+			}
 		}
 	}
 	current, _, err := m.data.Job(job.ID)
@@ -182,14 +189,11 @@ func (m *Manager) execute(ctx context.Context, job store.Job) error {
 		if err := progress("writing_files"); err != nil {
 			return err
 		}
-		if _, err := m.adoptionFiles(ctx, project.ProjectDir, project.YAML, envFiles, payload.FilesFingerprint, true); err != nil {
+		if _, err := m.adoptionFiles(ctx, project.ProjectDir, project.YAML, materializedEnvironment(variables, envFiles), payload.FilesFingerprint, true); err != nil {
 			return fail("Project files could not be adopted without overwriting existing files; review again.")
 		}
 		if err := progress("committing"); err != nil {
 			return err
-		}
-		if err := writeProjectVariables(ctx, project); err != nil {
-			return fail("Project interpolation values could not be saved to the host files.")
 		}
 		if err := m.data.CommitManagedJob(job, &project, false, "verified"); err != nil {
 			return fail("Adopted files were preserved, but project metadata could not be saved.")
@@ -346,8 +350,8 @@ func (m *Manager) Reconcile(ctx context.Context, job store.Job) error {
 			return store.ErrJobChanged
 		}
 		preview := scopedFilePreview(work.Source, work.Service)
-		preview = fileServiceVerification(preview, serviceRuntime(work.Runtime, work.Service), work.Service)
-		if err := m.verifyFileDeployment(ctx, job.ProjectName, preview.model, work.Targets, work); err != nil {
+		preview = fileServiceVerification(preview, selectedFileRuntime(work.Source, work.Runtime, work.Service), work.Service)
+		if err := m.verifyFileDeployment(ctx, job.ProjectName, work.Targets, work); err != nil {
 			return err
 		}
 		if len(expectedServices(preview.model)) > 0 {

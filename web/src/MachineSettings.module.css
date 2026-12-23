@@ -33,7 +33,7 @@
 }
 .summary {
   padding: var(--space-4);
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   cursor: pointer;
   list-style: none;
   min-block-size: 2.75rem;

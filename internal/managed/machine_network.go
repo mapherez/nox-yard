@@ -25,12 +25,13 @@ type MachineNetworkStatus struct {
 	Job       *store.Job           `json:"job,omitempty"`
 }
 type networkPlan struct {
-	Before   FileSnapshot
-	After    FileSnapshot
-	Runtime  []container.InspectResponse
-	Network  store.MachineNetwork
-	Revision int64
-	Mutating bool
+	Before          FileSnapshot
+	After           FileSnapshot
+	Runtime         []container.InspectResponse
+	Network         store.MachineNetwork
+	Revision        int64
+	ConfirmedOrigin string
+	Mutating        bool
 }
 
 func machineSelf(ctx context.Context) (container.InspectResponse, error) {
@@ -203,7 +204,35 @@ func prepareNetworkFiles(before FileSnapshot, network store.MachineNetwork) (Fil
 	return after, nil
 }
 
-func (m *Manager) ApplyMachineNetwork(ctx context.Context, revision int64) (store.Job, error) {
+// Only auth-setup can register a different login callback. A network-only
+// worker can change the web binding behind a stable, explicitly reviewed
+// public address. Never infer proxy topology from a hostname or port number.
+func (m *Manager) checkNetworkOrigin(current, requested store.NetworkEndpoint, after FileSnapshot, confirmed string) error {
+	login, found, err := m.data.NoXLoginConfiguration()
+	if err != nil || !found || login.Origin == "" {
+		return errors.New("Verify NoX Login enrollment before applying network settings.")
+	}
+	if current != requested && confirmed != login.Origin {
+		return errors.New("Confirm that the public Yard URL will stay reachable. To change it, update NOX_PUBLIC_URL and recreate auth-setup and nox-yard together through Compose.")
+	}
+	services := filePreview(after).model.Services
+	_, hasSetup := services["auth-setup"]
+	for _, name := range []string{"nox-yard", "auth-setup"} {
+		if name == "auth-setup" && !hasSetup {
+			continue
+		}
+		value := services[name].Environment["NOX_PUBLIC_URL"]
+		if !hasSetup && value == nil && current == requested {
+			continue
+		}
+		if value == nil || *value != login.Origin {
+			return errors.New("The Compose public URL differs from the NoX Login callback. Update NOX_PUBLIC_URL and recreate auth-setup and nox-yard together through Compose.")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) ApplyMachineNetwork(ctx context.Context, revision int64, confirmedOrigin string) (store.Job, error) {
 	settings, err := m.data.MachineSettings()
 	if err != nil {
 		return store.Job{}, err
@@ -235,6 +264,9 @@ func (m *Manager) ApplyMachineNetwork(ctx context.Context, revision int64) (stor
 	if err := resolveFileSnapshot(ctx, &after); err != nil {
 		return store.Job{}, err
 	}
+	if err := m.checkNetworkOrigin(networkOf(self).Yard, settings.Network.Yard, after, confirmedOrigin); err != nil {
+		return store.Job{}, err
+	}
 	health := filePreview(after).model.Services["nox-yard"].Healthcheck
 	if health == nil || health.Disable || !strings.Contains(strings.Join(health.Test, " "), "http://127.0.0.1:8080/healthz") {
 		return store.Job{}, errors.New("Network recreation requires Yard's /healthz Docker healthcheck.")
@@ -254,7 +286,7 @@ func (m *Manager) ApplyMachineNetwork(ctx context.Context, revision int64) (stor
 		return job, err
 	}
 	job.ProjectName = name
-	plan := networkPlan{Before: before, After: after, Runtime: serviceRuntime(runtime, "nox-yard"), Network: settings.Network, Revision: revision}
+	plan := networkPlan{ConfirmedOrigin: confirmedOrigin, Before: before, After: after, Runtime: serviceRuntime(runtime, "nox-yard"), Network: settings.Network, Revision: revision}
 	encoded, _ := json.Marshal(plan)
 	job.Payload = string(encoded)
 	// Reserve first, then recheck the settings revision before launching.
@@ -359,6 +391,13 @@ func RunNetworkWorker(data *store.Store, id, owner string) (result error) {
 		failureMessage = "The existing Yard container changed before application; review it before retrying. No network changes were applied."
 		return store.ErrJobChanged
 	}
+	if len(plan.Runtime) != 1 {
+		return ErrInvalidSource
+	}
+	if err := m.checkNetworkOrigin(networkOf(plan.Runtime[0]).Yard, plan.Network.Yard, plan.After, plan.ConfirmedOrigin); err != nil {
+		failureMessage = err.Error()
+		return err
+	}
 	if err := data.JobProgress(id, owner, "saving_configuration", nil, nil); err != nil {
 		return err
 	}
@@ -372,9 +411,6 @@ func RunNetworkWorker(data *store.Store, id, owner string) (result error) {
 		return err
 	}
 	preview := scopedFilePreview(plan.After, "nox-yard")
-	if len(plan.Runtime) != 1 {
-		return ErrInvalidSource
-	}
 	definition, err := resolvedDefinition(preview, plan.After.Directory, map[string]string{"nox-yard": plan.Runtime[0].Image})
 	if err != nil {
 		return err
@@ -407,6 +443,10 @@ func RunNetworkWorker(data *store.Store, id, owner string) (result error) {
 	}
 	if !verified {
 		return fmt.Errorf("published ports or /healthz verification failed")
+	}
+	if err := m.checkNetworkOrigin(networkOf(plan.Runtime[0]).Yard, plan.Network.Yard, plan.After, plan.ConfirmedOrigin); err != nil {
+		failureMessage = err.Error()
+		return err
 	}
 	if err := m.markObservedSource(ctx, job.ProjectName); err != nil {
 		return err

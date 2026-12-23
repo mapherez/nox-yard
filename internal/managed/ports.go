@@ -46,7 +46,7 @@ func (m *Manager) assessServicePorts(ctx context.Context, name, service string, 
 
 func desiredHostPorts(model composeModel) ([]hostPortClaim, error) {
 	claims := []hostPortClaim{}
-	for service := range expectedServices(model) {
+	for service, expected := range expectedServices(model) {
 		for _, port := range model.Services[service].Ports {
 			if port.Published == "" || port.Published == "0" {
 				continue // Docker allocates an ephemeral host port.
@@ -74,6 +74,9 @@ func desiredHostPorts(model composeModel) ([]hostPortClaim, error) {
 			protocol := port.Protocol
 			if protocol == "" {
 				protocol = "tcp"
+			}
+			if expected.replicas > 1 {
+				return nil, fmt.Errorf("%w: service %s cannot publish fixed host port %d/%s on %d replicas", ErrConflict, service, first, protocol, expected.replicas)
 			}
 			claims = append(claims, hostPortClaim{first, last, address, protocol, service})
 		}
@@ -114,7 +117,10 @@ func compareHostPorts(name string, claims []hostPortClaim, items []container.Sum
 func compareServiceHostPorts(name, service string, claims []hostPortClaim, items []container.Summary) error {
 	for index, claim := range claims {
 		for _, prior := range claims[:index] {
-			if prior.owner != claim.owner && overlappingHostPorts(prior, claim) {
+			if overlappingHostPorts(prior, claim) {
+				if prior.owner == claim.owner {
+					return fmt.Errorf("%w: service %s publishes host port %d/%s more than once", ErrConflict, claim.owner, claim.first, claim.protocol)
+				}
 				return fmt.Errorf("%w: host port %d/%s overlaps between services %s and %s", ErrConflict, max(prior.first, claim.first), claim.protocol, prior.owner, claim.owner)
 			}
 		}

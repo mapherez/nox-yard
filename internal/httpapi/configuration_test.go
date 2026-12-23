@@ -100,3 +100,21 @@ func TestConfigurationRoutesProtectSecretsAndConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserConfigurationPreservesEmptyAndUnset(t *testing.T) {
+	view := managed.FileConfigurationView{RefreshWarning: "reload", Variables: []managed.ConfigurationVariable{{Name: "EMPTY"}, {Name: "UNSET", Unset: true}}}
+	data, err := json.Marshal(browserConfiguration(view))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Variables []struct {
+			Name  string
+			Unset bool
+		}
+		RefreshWarning string
+	}
+	if err := json.Unmarshal(data, &result); err != nil || len(result.Variables) != 2 || result.Variables[0].Unset || !result.Variables[1].Unset || result.RefreshWarning != "reload" {
+		t.Fatal(string(data), err)
+	}
+}

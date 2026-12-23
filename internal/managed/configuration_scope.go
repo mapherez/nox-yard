@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 
+	"github.com/mapherez/nox-yard/internal/recreate"
 	"github.com/mapherez/nox-yard/internal/store"
 	"github.com/moby/moby/api/types/container"
 )
@@ -55,7 +57,19 @@ func fileOperationFingerprint(source FileSnapshot, runtime []container.InspectRe
 
 func fileServiceRuntime(source FileSnapshot, runtime []container.InspectResponse, service string) ([]container.InspectResponse, error) {
 	if service == "" {
-		return selectedFileRuntime(source, runtime, service), nil
+		selected := selectedFileRuntime(source, runtime, service)
+		states := map[string]bool{}
+		for _, item := range selected {
+			if item.Config == nil || item.State == nil {
+				return nil, ErrConflict
+			}
+			name := item.Config.Labels["com.docker.compose.service"]
+			if running, ok := states[name]; ok && running != item.State.Running {
+				return nil, fmt.Errorf("%w: service %s has both running and stopped replicas. Align their states before recreating the project", ErrConflict, name)
+			}
+			states[name] = item.State.Running
+		}
+		return selected, nil
 	}
 	if _, exists := filePreview(source).model.Services[service]; !exists {
 		return nil, fmt.Errorf("%w: the selected service is absent from the current Compose configuration", ErrInvalidSource)
@@ -109,6 +123,79 @@ func scopedFilePreview(source FileSnapshot, service string) Preview {
 	return preview
 }
 
+// The same plan drives review and startup. Compose may start dependencies of
+// an explicitly started service, even when they were left stopped on the host.
+func fileServicePlan(preview Preview, selected []container.InspectResponse, service string, defaults map[string]imageDefaults) ([]recreate.ServicePlan, error) {
+	expected := expectedServices(preview.model)
+	plans := map[string]*recreate.ServicePlan{}
+	for name, want := range expected {
+		image := preview.model.Services[name].Image
+		local := defaults[image]
+		plans[name] = &recreate.ServicePlan{Name: name, Image: image, ImageID: local.ID, Platform: local.Platform, Replicas: want.replicas, OneShot: want.oneshot, Start: true}
+	}
+	for _, item := range selected {
+		if item.Config == nil || item.State == nil {
+			return nil, ErrConflict
+		}
+		name := item.Config.Labels["com.docker.compose.service"]
+		plan := plans[name]
+		if plan == nil {
+			return nil, fmt.Errorf("%w: review the active replica count for service %s before recreation", ErrConflict, name)
+		}
+		plan.Current++
+		plan.Start = item.State.Running
+	}
+	if service == "" {
+		visited := map[string]bool{}
+		var checkDependencies func(string) error
+		checkDependencies = func(name string) error {
+			if visited[name] {
+				return nil
+			}
+			visited[name] = true
+			for dependency := range preview.model.Services[name].DependsOn {
+				dep := plans[dependency]
+				if dep == nil {
+					continue
+				}
+				if !dep.Start && !dep.OneShot {
+					return fmt.Errorf("%w: starting %s would also start stopped dependency %s. Review the project before recreation", ErrConflict, name, dependency)
+				}
+				dep.Start = true
+				if err := checkDependencies(dependency); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for name, plan := range plans {
+			if plan.Start {
+				if err := checkDependencies(name); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	result := make([]recreate.ServicePlan, 0, len(plans))
+	for _, plan := range plans {
+		result = append(result, *plan)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	if len(result) == 0 {
+		return nil, fmt.Errorf("%w: no active services to recreate", ErrInvalidSource)
+	}
+	return result, nil
+}
+
+func reviewedFileFingerprint(source FileSnapshot, runtime []container.InspectResponse, operation, service string, plans []recreate.ServicePlan) string {
+	base := fileOperationFingerprint(source, runtime, operation, service)
+	if operation != "recreate" {
+		return base
+	}
+	encoded, _ := json.Marshal(plans)
+	return fingerprint(append([]byte(base), encoded...))
+}
+
 func fileCreateArgs(operation, service string) []string {
 	args := []string{"up", "--no-start", "--no-build", "--pull", "never"}
 	if service != "" {
@@ -124,25 +211,51 @@ func fileCreateArgs(operation, service string) []string {
 }
 
 func fileServiceVerification(preview Preview, previous []container.InspectResponse, service string) Preview {
-	if service != "" && len(previous) > 0 && previous[0].State != nil && !previous[0].State.Running {
-		definition := preview.model.Services[service]
-		zero := 0
-		definition.Scale, definition.Deploy.Replicas = &zero, nil
-		preview.model.Services[service] = definition
+	// Readiness only waits for services that should actually start. The
+	// separate identity check still uses every planned replica, including stops.
+	plans, err := fileServicePlan(preview, previous, service, nil)
+	if err != nil {
 		return preview
 	}
-	return fileVerification(preview, previous)
+	preview.model.ActiveServices = []string{}
+	for _, plan := range plans {
+		if plan.Start {
+			preview.model.ActiveServices = append(preview.model.ActiveServices, plan.Name)
+		}
+	}
+	return preview
 }
 
-func (m *Manager) verifyFileDeployment(ctx context.Context, name string, model composeModel, targets map[string]string, work *fileDeployment) error {
+func (m *Manager) verifyFileDeployment(ctx context.Context, name string, targets map[string]string, work *fileDeployment) error {
+	current, err := m.runtime(ctx, name)
+	if err != nil {
+		return err
+	}
+	preview := scopedFilePreview(work.Source, work.Service)
+	prior, err := fileServiceRuntime(work.Source, work.Runtime, work.Service)
+	if err != nil {
+		return err
+	}
+	plans, err := fileServicePlan(preview, prior, work.Service, nil)
+	if err != nil {
+		return err
+	}
+	actual := selectedFileRuntime(work.Source, current, work.Service)
+	if !unchangedImages(preview.model, actual, targets) {
+		return store.ErrJobChanged
+	}
+	for _, plan := range plans {
+		for _, item := range serviceRuntime(actual, plan.Name) {
+			state := item.State
+			if state == nil || state.Dead || state.Restarting || state.Paused || state.Running != (plan.Start && !plan.OneShot) {
+				return store.ErrJobChanged
+			}
+			if plan.Start && plan.OneShot && (state.Status != "exited" || state.ExitCode != 0) {
+				return store.ErrJobChanged
+			}
+		}
+	}
 	if work.Service == "" {
-		current, err := m.runtime(ctx, name)
-		if err != nil {
-			return err
-		}
-		if !unchangedImages(model, selectedFileRuntime(work.Source, current, ""), targets) {
-			return store.ErrJobChanged
-		}
 		selected := map[string]bool{}
 		for _, item := range selectedFileRuntime(work.Source, work.Runtime, "") {
 			selected[item.ID] = true
@@ -163,28 +276,9 @@ func (m *Manager) verifyFileDeployment(ctx context.Context, name string, model c
 		}
 		return nil
 	}
-	runtime, err := m.runtime(ctx, name)
-	if err != nil {
-		return err
-	}
-	if !unchangedImages(model, serviceRuntime(runtime, work.Service), targets) {
-		return store.ErrJobChanged
-	}
-	expected := expectedServices(scopedFilePreview(work.Source, work.Service).model)[work.Service]
-	if len(serviceRuntime(runtime, work.Service)) != expected.replicas {
-		return store.ErrJobChanged
-	}
-	before, after := otherServiceRuntime(work.Runtime, work.Service), otherServiceRuntime(runtime, work.Service)
+	before, after := otherServiceRuntime(work.Runtime, work.Service), otherServiceRuntime(current, work.Service)
 	if adoptionRuntimeFingerprint(before) != adoptionRuntimeFingerprint(after) || !sameRunningState(before, after) {
 		return store.ErrJobChanged
-	}
-	old := serviceRuntime(work.Runtime, work.Service)
-	if len(old) > 0 && !old[0].State.Running {
-		for _, item := range serviceRuntime(runtime, work.Service) {
-			if item.State == nil || item.State.Running {
-				return store.ErrJobChanged
-			}
-		}
 	}
 	return nil
 }

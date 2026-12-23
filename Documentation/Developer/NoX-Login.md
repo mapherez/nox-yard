@@ -52,6 +52,8 @@ Changing Yard's canonical URL means updating its environment and recreating the 
 
 Sessions last one year, renewable with use. Yard checks current account/session admission through local Auth and reuses it for no more than five minutes. Renewal starts slightly early to leave time for the existing 15-second stream heartbeat and bounded Auth request. It does not repeat Google login. Expired validation cannot be extended on outage or denial. Active SSE/terminal connections retain their existing expiry/revocation checks.
 
+An authenticated dashboard checks browser renewal hourly. The renewal dialog shows the server session expiry and offers to keep editing or leave the page for a fresh sign-in. Deferring schedules another check in five minutes. Drafts remain in memory. An unauthenticated response or session expiry event still closes the protected dashboard immediately.
+
 The browser periodically checks whether the Auth cookie needs a normal SSO redirect before its expiry; an already valid Auth session returns without another Google account selection. Application cookies and persisted Auth credentials remain independent of another device's login.
 
 `POST /api/logout` retains Origin and CSRF validation. It revokes the app credential when reachable and always removes the local Yard session/cookie on successful local sign-out. It leaves Auth SSO and other apps intact. Suite-wide logout belongs to Backend/Portal, not a new Yard or Auth management screen. Existing direct MCP and Control API tokens/policies are unchanged.

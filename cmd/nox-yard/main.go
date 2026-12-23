@@ -45,7 +45,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) == 6 && os.Args[1] == "log-export-helper" {
-		result, err := logexport.Run("/export-root", os.Args[3], os.Args[2], os.Args[5], os.Args[4] == "create", os.Stdin)
+		result, err := logexport.Run("/export-root", os.Args[3], os.Args[4], os.Args[2], os.Args[5], os.Stdin)
 		if err != nil {
 			return err
 		}

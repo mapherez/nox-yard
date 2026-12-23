@@ -3,7 +3,9 @@ package managed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,17 +66,16 @@ func TestServiceCreateExcludesDependenciesAndOrphanRemoval(t *testing.T) {
 func TestServiceVerificationIgnoresUnselectedImagesButDetectsPeerChanges(t *testing.T) {
 	source, runtime := scopeFixture()
 	manager := &Manager{runtime: func(context.Context, string) ([]container.InspectResponse, error) { return runtime, nil }}
-	preview := scopedFilePreview(source, "app")
 	previous := append([]container.InspectResponse{}, runtime...)
 	for i := range runtime[:2] {
 		runtime[i].Image = "new:app"
 	}
 	work := &fileDeployment{Source: source, Service: "app", Runtime: previous}
-	if err := manager.verifyFileDeployment(t.Context(), "sample", preview.model, map[string]string{"app": "new:app"}, work); err != nil {
+	if err := manager.verifyFileDeployment(t.Context(), "sample", map[string]string{"app": "new:app"}, work); err != nil {
 		t.Fatal("unselected images incorrectly verified", err)
 	}
 	runtime[3].ID = "replacement-db"
-	if err := manager.verifyFileDeployment(t.Context(), "sample", preview.model, map[string]string{"app": "new:app"}, work); err == nil {
+	if err := manager.verifyFileDeployment(t.Context(), "sample", map[string]string{"app": "new:app"}, work); err == nil {
 		t.Fatal("dependency replacement was missed")
 	}
 }
@@ -111,5 +112,91 @@ func TestFileOperationFingerprintIncludesExternalRestartRevision(t *testing.T) {
 	}
 	if sameRunningState(first, next) {
 		t.Fatal("external restart was accepted before mutation")
+	}
+}
+
+func TestProjectRecreationProtectsStoppedReplicasAndDependencies(t *testing.T) {
+	source, runtime := scopeFixture()
+	runtime[1].State.Running = false
+	if _, err := fileServiceRuntime(source, runtime, ""); !errors.Is(err, ErrConflict) {
+		t.Fatal("mixed states accepted in project scope", err)
+	}
+	runtime[1].State.Running = true
+	source.Resolved = json.RawMessage(`{"services":{"app":{"image":"app:v2","deploy":{"replicas":2},"depends_on":{"db":{"condition":"service_started"}}},"db":{"image":"db:v1"},"init":{"image":"init:v1"}}}`)
+	runtime[3].State.Running = false
+	if _, err := fileServicePlan(filePreview(source), runtime, "", nil); !errors.Is(err, ErrConflict) {
+		t.Fatal("stopped dependency would start", err)
+	}
+	if _, err := fileServicePlan(scopedFilePreview(source, "app"), runtime[:2], "app", nil); err != nil {
+		t.Fatal("service-only creation has --no-deps", err)
+	}
+}
+
+func TestProjectVerificationRequiresExactStoppedReplicaCount(t *testing.T) {
+	source, prior := scopeFixture()
+	source.ActiveServices = []string{"app"}
+	for i := range prior[:2] {
+		prior[i].State.Running = false
+	}
+	work := &fileDeployment{Source: source, Runtime: prior}
+	targets := map[string]string{"app": "old:app"}
+	for _, tc := range []struct {
+		count          int
+		running, valid bool
+	}{{1, false, false}, {1, true, false}, {2, true, false}, {3, false, false}, {2, false, true}} {
+		actual := slices.Clone(prior[2:])
+		for i := range tc.count {
+			item := prior[0]
+			item.ID = strings.Repeat(string(rune('p'+i)), 64)
+			item.State = &container.State{Running: tc.running}
+			actual = append(actual, item)
+		}
+		m := Manager{runtime: func(context.Context, string) ([]container.InspectResponse, error) { return actual, nil }}
+		if err := m.verifyFileDeployment(t.Context(), "sample", targets, work); (err == nil) != tc.valid {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestRecreationReviewIncludesNewServicesAndPinsLocalImages(t *testing.T) {
+	source, runtime := scopeFixture()
+	source.ActiveServices = []string{"app", "init", "db", "worker"}
+	source.Resolved = json.RawMessage(`{"services":{"worker":{"image":"worker:v1","profiles":["debug"]},"app":{"image":"app:v2","deploy":{"replicas":3},"depends_on":{"init":{"condition":"service_completed_successfully"}}},"init":{"image":"init:v1"},"db":{"image":"db:v1"}}}`)
+	preview := filePreview(source)
+	runtime[3].State.Running = false
+	manager := Manager{imageDefaults: func(_ context.Context, reference string) (imageDefaults, error) {
+		return imageDefaults{ID: "local:" + reference, Platform: "linux/amd64"}, nil
+	}}
+	defaults, err := manager.fileImageDefaults(t.Context(), preview, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := fileServicePlan(preview, runtime, "", defaults)
+	if err != nil || len(plans) != 4 {
+		t.Fatal(plans, err)
+	}
+	app, db, init, worker := plans[0], plans[1], plans[2], plans[3]
+	if app.Name != "app" || app.Current != 2 || app.Replicas != 3 || app.Image != "app:v2" || app.ImageID != "local:app:v2" || !app.Start || db.Start || !init.OneShot || !init.Start || worker.Name != "worker" || worker.Current != 0 || !worker.Start {
+		t.Fatal(plans)
+	}
+	reviewed := reviewedFileFingerprint(source, runtime, "recreate", "", plans)
+	slices.Reverse(runtime)
+	reordered, err := fileServicePlan(preview, runtime, "", defaults)
+	if err != nil || !slices.Equal(plans, reordered) || reviewed != reviewedFileFingerprint(source, runtime, "recreate", "", reordered) {
+		t.Fatal("runtime order changed review", err)
+	}
+	for _, updated := range []imageDefaults{{ID: "different", Platform: app.Platform}, {ID: app.ImageID, Platform: "linux/arm64"}} {
+		defaults[app.Image] = updated
+		next, err := fileServicePlan(preview, runtime, "", defaults)
+		if err != nil || reviewed == reviewedFileFingerprint(source, runtime, "recreate", "", next) {
+			t.Fatal("retag or changed platform accepted", err)
+		}
+		if reviewedFileFingerprint(source, runtime, "update", "", plans) != reviewedFileFingerprint(source, runtime, "update", "", next) {
+			t.Fatal("local cache unexpectedly pinned Update")
+		}
+	}
+	manager.imageDefaults = func(context.Context, string) (imageDefaults, error) { return imageDefaults{}, errors.New("evicted") }
+	if _, err := manager.fileImageDefaults(t.Context(), preview, nil); err == nil {
+		t.Fatal("missing local image accepted")
 	}
 }

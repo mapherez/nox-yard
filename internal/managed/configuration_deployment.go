@@ -22,15 +22,17 @@ import (
 )
 
 type fileDeployment struct {
-	Self           bool
-	Service        string
-	Source         FileSnapshot
-	Runtime        []container.InspectResponse
-	Targets        map[string]string
-	Definition     string
-	Mutation       bool
-	DatabaseBackup string
-	VerifiedYard   *yardrelease.Candidate
+	ReviewedFingerprint string
+	Self                bool
+	YardID              string
+	Service             string
+	Source              FileSnapshot
+	Runtime             []container.InspectResponse
+	Targets             map[string]string
+	Definition          string
+	Mutation            bool
+	DatabaseBackup      string
+	VerifiedYard        *yardrelease.Candidate
 }
 
 func (m *Manager) FilePreview(ctx context.Context, name, operation string) (recreate.Preview, error) {
@@ -52,7 +54,10 @@ func (m *Manager) ServiceFilePreview(ctx context.Context, name, operation, servi
 	if err != nil {
 		return recreate.Preview{}, err
 	}
-	selected, err := fileServiceRuntime(source, runtime, service)
+	selected := selectedFileRuntime(source, runtime, service)
+	if operation != "pull" {
+		selected, err = fileServiceRuntime(source, runtime, service)
+	}
 	if err != nil {
 		return recreate.Preview{}, err
 	}
@@ -81,15 +86,28 @@ func (m *Manager) ServiceFilePreview(ctx context.Context, name, operation, servi
 		}
 		sort.Strings(keys)
 		view.Items = append(view.Items, recreate.Item{ID: item.ID, Name: strings.TrimPrefix(item.Name, "/"), Service: item.Config.Labels["com.docker.compose.service"], Image: item.Config.Image, ImageID: item.Image, Running: item.State.Running, Environment: keys, Preserved: []string{"host Compose files", "environment files", "volumes", "bind data", "running/stopped state"}})
-		view.Order = append(view.Order, item.Config.Labels["com.docker.compose.service"])
 	}
 	preview := scopedFilePreview(source, service)
 	if operation != "pull" {
 		if err := m.assessServicePorts(ctx, name, service, preview.model); err != nil {
 			return view, err
 		}
+		var defaults map[string]imageDefaults
+		if operation == "recreate" {
+			defaults, err = m.fileImageDefaults(ctx, preview, nil)
+			if err != nil {
+				return view, fmt.Errorf("%w: %v", ErrInvalidSource, err)
+			}
+		}
+		view.Services, err = fileServicePlan(preview, selected, service, defaults)
+		if err != nil {
+			return view, err
+		}
+		for _, plan := range view.Services {
+			view.Order = append(view.Order, plan.Name)
+		}
 	}
-	view.Fingerprint = fileOperationFingerprint(source, runtime, operation, service)
+	view.Fingerprint = reviewedFileFingerprint(source, runtime, operation, service, view.Services)
 	return view, nil
 }
 
@@ -130,30 +148,28 @@ func (m *Manager) ServiceFileOperation(ctx context.Context, name, operation, ser
 	if err != nil {
 		return store.Job{}, err
 	}
-	if fileOperationFingerprint(source, runtime, operation, service) != preview.Fingerprint {
+	if reviewedFileFingerprint(source, runtime, operation, service, preview.Services) != preview.Fingerprint {
 		return store.Job{}, fmt.Errorf("%w: project changed during confirmation; review again", ErrConflict)
 	}
-	if err := m.data.SetFileConfiguration(configurationLocation(source)); err != nil {
+	if err := m.data.ObserveFileConfiguration(source.observedLocation, configurationLocation(source)); err != nil {
 		return store.Job{}, err
 	}
 	project := store.ManagedProject{Name: name, ProjectDir: source.Directory, YAML: string(source.Resolved), VariablesJSON: "{}", EnvFilesJSON: "{}"}
-	hostname, _ := os.Hostname()
-	self := false
-	selected, err := fileServiceRuntime(source, runtime, service)
+	selected := selectedFileRuntime(source, runtime, service)
+	if operation != "pull" {
+		selected, err = fileServiceRuntime(source, runtime, service)
+	}
 	if err != nil {
 		return store.Job{}, err
 	}
-	for _, item := range selected {
-		if strings.HasPrefix(item.ID, hostname) && item.Config != nil && item.Config.Labels["com.docker.compose.service"] == "nox-yard" {
-			self = true
-		}
-	}
+	yardID := runningYardID(selected)
+	self := yardID != ""
 	if self && operation != "pull" {
 		if err := validateSelfFileConfiguration(filePreview(source), runtime, m.data.Directory()); err != nil {
 			return store.Job{}, err
 		}
 	}
-	work := &fileDeployment{Self: self, Service: service, Source: source, Runtime: runtime}
+	work := &fileDeployment{ReviewedFingerprint: preview.Fingerprint, Self: self, YardID: yardID, Service: service, Source: source, Runtime: runtime}
 	if self && operation == "update" {
 		verificationErr := m.prepareSignedYardUpdate(ctx, work, scopedFilePreview(source, service))
 		message := ""
@@ -217,6 +233,11 @@ func filePreview(source FileSnapshot) Preview {
 }
 
 func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payload workerPayload) error {
+	if enabled, err := m.data.ScheduleEnabled(job); err != nil {
+		return err
+	} else if !enabled {
+		return m.data.FinishJob(job.ID, job.Owner, "succeeded", "skipped", "Automatic updates were disabled before execution.", "")
+	}
 	work := payload.FileJob
 	preview := scopedFilePreview(work.Source, work.Service)
 	selected := selectedFileRuntime(work.Source, work.Runtime, work.Service)
@@ -305,7 +326,26 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 			return fail(err.Error())
 		}
 	}
+	var plans []recreate.ServicePlan
+	var defaults map[string]imageDefaults
 	if job.Operation != "pull" {
+		selected, err = fileServiceRuntime(work.Source, work.Runtime, work.Service)
+		if err != nil {
+			return fail(err.Error())
+		}
+		if job.Operation == "recreate" {
+			defaults, err = m.fileImageDefaults(ctx, preview, nil)
+			if err != nil {
+				return fail(err.Error())
+			}
+		}
+		plans, err = fileServicePlan(preview, selected, work.Service, defaults)
+		if err != nil {
+			return fail(err.Error())
+		}
+		if job.Operation == "recreate" && reviewedFileFingerprint(work.Source, work.Runtime, job.Operation, work.Service, plans) != work.ReviewedFingerprint {
+			return fail("The reviewed local images or configuration changed. Review Recreate again.")
+		}
 		payload.Deployment = &deploymentSnapshot{Runtime: selected}
 		if err := m.retainDeploymentImages(ctx, job, payload); err != nil {
 			return fail("Previous images could not be retained for recovery.")
@@ -319,9 +359,11 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 			return fail("Image pull failed: " + err.Error())
 		}
 	}
-	defaults, err := m.fileImageDefaults(ctx, preview, work.VerifiedYard)
-	if err != nil {
-		return fail(err.Error())
+	if defaults == nil {
+		defaults, err = m.fileImageDefaults(ctx, preview, work.VerifiedYard)
+		if err != nil {
+			return fail(err.Error())
+		}
 	}
 	images, targets := imageTargets(preview, defaults)
 	work.Targets = targets
@@ -331,14 +373,21 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 	if job.Operation == "pull" {
 		return m.data.FinishJob(job.ID, job.Owner, "succeeded", "cached", "", "")
 	}
-	if job.ScheduleKey != "" {
-		if !fileAutomaticRuntime(job.ProjectName, preview, runtime) {
-			return m.data.FinishJob(job.ID, job.Owner, "succeeded", "skipped", "Project is stopped, unstable or protected.", "")
+	skip := func(reason string) error {
+		if err := m.data.FinishJob(job.ID, job.Owner, "succeeded", "skipped", reason, ""); err != nil {
+			return err
 		}
+		m.cleanupDeployment(job, payload.Deployment)
+		return nil
+	}
+	if job.ScheduleKey != "" && !fileAutomaticRuntime(work.YardID, preview, runtime) {
+		return skip("Project is stopped, unstable or protected.")
+	}
+	if job.Operation == "update" {
 		if reason, err := m.data.UpdateCandidate(job, images); err != nil {
 			return err
 		} else if reason != "" {
-			return m.data.FinishJob(job.ID, job.Owner, "succeeded", "skipped", reason, "")
+			return skip(reason)
 		}
 	}
 	if job.Operation == "update" && unchangedImages(preview.model, runtime, targets) {
@@ -373,13 +422,13 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 	}
 	if job.ScheduleKey != "" {
 		runtime, err = m.runtime(ctx, job.ProjectName)
-		if err != nil || !fileAutomaticRuntime(job.ProjectName, preview, runtime) {
+		if err != nil || !fileAutomaticRuntime(work.YardID, preview, runtime) {
 			return fail("Project stopped or became unstable before automatic replacement.")
 		}
 		if reason, err := m.data.UpdateCandidate(job, images); err != nil {
 			return err
 		} else if reason != "" {
-			return m.data.FinishJob(job.ID, job.Owner, "succeeded", "skipped", reason, "")
+			return skip(reason)
 		}
 	}
 	fresh, err := m.runtime(ctx, job.ProjectName)
@@ -421,26 +470,12 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 	if err := runResolvedCompose(ctx, job.ProjectName, work.Source.Directory, work.Definition, args...); err != nil {
 		return fail("Recreate failed: " + err.Error())
 	}
-	wanted, existed := map[string]bool{}, map[string]bool{}
-	for _, item := range selected {
-		service := item.Config.Labels["com.docker.compose.service"]
-		existed[service] = true
-		if item.State.Running {
-			wanted[service] = true
-		}
-	}
-	for service := range expectedServices(preview.model) {
-		if !existed[service] {
-			wanted[service] = true
-		}
-	}
 	services := []string{}
-	for service := range wanted {
-		if _, exists := preview.model.Services[service]; exists {
-			services = append(services, service)
+	for _, plan := range plans {
+		if plan.Start {
+			services = append(services, plan.Name)
 		}
 	}
-	sort.Strings(services)
 	if len(services) > 0 {
 		args = []string{"up", "-d", "--no-recreate", "--no-build", "--pull", "never"}
 		if work.Service != "" {
@@ -460,8 +495,8 @@ func (m *Manager) executeFileDeployment(ctx context.Context, job store.Job, payl
 			return fail("Recreate verification failed: " + err.Error())
 		}
 	}
-	if err := m.verifyFileDeployment(ctx, job.ProjectName, verification.model, targets, work); err != nil {
-		return fail("Recreated images did not match the prepared local images.")
+	if err := m.verifyFileDeployment(ctx, job.ProjectName, targets, work); err != nil {
+		return fail("Recreated images, replica counts or running states differ from the reviewed configuration.")
 	}
 	if err := m.markObservedSource(ctx, job.ProjectName); err != nil {
 		return fail("Configuration source metadata could not be committed.")
@@ -580,17 +615,56 @@ func fileVerification(preview Preview, previous []container.InspectResponse) Pre
 	return preview
 }
 
-func fileAutomaticRuntime(name string, preview Preview, runtime []container.InspectResponse) bool {
-	self := name == "nox-yard"
+func runningYardID(runtime []container.InspectResponse) string {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		return ""
+	}
 	for _, item := range runtime {
-		if item.Config != nil && item.Config.Labels["com.docker.compose.service"] == "nox-yard" {
-			self = true
+		if strings.HasPrefix(item.ID, hostname) && item.Config != nil && item.Config.Labels["com.docker.compose.service"] == "nox-yard" {
+			return item.ID
 		}
 	}
-	if !self {
+	return ""
+}
+
+// The independent worker has its own hostname. Use the Yard container ID
+// captured by the admitting process and require all peers to be completed
+// initializers explicitly declared by the reviewed Compose model.
+func fileAutomaticRuntime(yardID string, preview Preview, runtime []container.InspectResponse) bool {
+	if yardID == "" {
 		return automaticRuntime(preview, selectedFileRuntime(FileSnapshot{ActiveServices: preview.model.ActiveServices}, runtime, ""))
 	}
-	return len(runtime) == 1 && runtime[0].State != nil && runtime[0].State.Running && !runtime[0].State.Restarting && !runtime[0].State.Paused && runtime[0].State.Health != nil && runtime[0].State.Health.Status == "healthy"
+	expected := expectedServices(preview.model)
+	if expected["nox-yard"].replicas != 1 {
+		return false
+	}
+	counts := map[string]int{}
+	for _, item := range runtime {
+		state := item.State
+		if item.Config == nil || state == nil || state.Paused || state.Restarting || state.Dead || state.OOMKilled {
+			return false
+		}
+		service := item.Config.Labels["com.docker.compose.service"]
+		match, ok := expected[service]
+		if !ok {
+			return false
+		}
+		counts[service]++
+		if service == "nox-yard" {
+			if item.ID != yardID || !state.Running || state.Health == nil || state.Health.Status != "healthy" {
+				return false
+			}
+		} else if !match.oneshot || state.Running || state.Status != "exited" || state.ExitCode != 0 {
+			return false
+		}
+	}
+	for service, want := range expected {
+		if counts[service] != want.replicas {
+			return false
+		}
+	}
+	return true
 }
 func (m *Manager) AssessFileAutomatic(ctx context.Context, name string) error {
 	source, err := m.readFileSnapshot(ctx, name)
@@ -601,7 +675,7 @@ func (m *Manager) AssessFileAutomatic(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if !fileAutomaticRuntime(name, filePreview(source), runtime) {
+	if !fileAutomaticRuntime(runningYardID(runtime), filePreview(source), runtime) {
 		return ErrConflict
 	}
 	return nil

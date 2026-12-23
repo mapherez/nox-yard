@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func scheduledFixture(t *testing.T, key, target, date string, due int64) Job {
@@ -296,5 +297,68 @@ func TestAutomaticAdmissionWaitsForFinishedWorkerCleanupAtomically(t *testing.T)
 	}
 	if err := data.CreateJob(next); err != nil {
 		t.Fatal("cleaned worker still blocks", err)
+	}
+}
+
+func TestRemovalDoesNotDisableParentSchedule(t *testing.T) {
+	data := scheduleStore(t)
+	ctx := t.Context()
+	const id = "compose:sample"
+	if _, err := data.SetProjectSchedule(ctx, id, id, true, 100); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"container:child", id} {
+		job, err := NewJob(target, "engine", "remove", []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := data.CreateJob(job); err != nil {
+			t.Fatal(err)
+		}
+		if err := data.FinishJob(job.ID, job.Owner, "succeeded", "removed", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		row, found, err := data.ProjectSchedule(ctx, id)
+		if err != nil || !found || row.Enabled != (target != id) || (row.NextAt != 0) != row.Enabled {
+			t.Fatal(target, row, err)
+		}
+	}
+}
+
+func TestRecoveryRemainsInHistoryAcrossSkippedOccurrences(t *testing.T) {
+	data := scheduleStore(t)
+	ctx := t.Context()
+	const id = "compose:sample"
+	row, err := data.SetProjectSchedule(ctx, id, id, true, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := NewJob(id, "engine", "restart", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := data.CreateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.FinishJob(job.ID, job.Owner, "failed", "recovery_required", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 35 {
+		due := int64(100 + 86400*i)
+		occurrence := ScheduleOccurrence{Key: id, DueAt: due, Date: time.Date(2026, 1, i+1, 0, 0, 0, 0, time.UTC).Format(time.DateOnly), NextAt: due + 86400}
+		if err := data.SkipSchedule(ctx, row, occurrence, "busy"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := data.Jobs(ctx, id, false)
+	if err != nil || len(history) != 31 || history[30].ID != job.ID || history[30].Outcome != "recovery_required" {
+		t.Fatal(len(history), err)
+	}
+	if err := data.AcknowledgeRecovery(job.ID, history[30].UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	history, err = data.Jobs(ctx, id, false)
+	if err != nil || len(history) != 30 {
+		t.Fatal(len(history), err)
 	}
 }

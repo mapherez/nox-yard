@@ -48,18 +48,19 @@ type Server struct {
 	machineAccess        bool
 	mcpListening         atomic.Bool
 	machineNetwork       func(context.Context) (any, error)
-	machineApply         func(context.Context, int64) (store.Job, error)
+	machineApply         func(context.Context, int64, string) (store.Job, error)
 	sessionCheckInterval time.Duration
 }
 
 type bootstrapResponse struct {
-	NeedsSetup     bool   `json:"needsSetup"`
-	Authenticated  bool   `json:"authenticated"`
-	Username       string `json:"username,omitempty"`
-	CSRFToken      string `json:"csrfToken,omitempty"`
-	LoginAvailable bool   `json:"loginAvailable"`
-	LoginReason    string `json:"loginReason,omitempty"`
-	RenewLogin     bool   `json:"renewLogin,omitempty"`
+	NeedsSetup       bool   `json:"needsSetup"`
+	Authenticated    bool   `json:"authenticated"`
+	Username         string `json:"username,omitempty"`
+	CSRFToken        string `json:"csrfToken,omitempty"`
+	LoginAvailable   bool   `json:"loginAvailable"`
+	LoginReason      string `json:"loginReason,omitempty"`
+	RenewLogin       bool   `json:"renewLogin,omitempty"`
+	SessionExpiresAt int64  `json:"sessionExpiresAt,omitempty"`
 }
 
 type errorResponse struct {
@@ -124,7 +125,7 @@ func (s *Server) SetSelfUpdate(manager *selfupdate.Manager) {
 // SetMCPHandler installs the always-on MCP adapter before serving requests.
 func (s *Server) SetMCPHandler(handler http.Handler) { s.mcp = handler }
 
-func (s *Server) ConfigureMachineAccess(status func(context.Context) (any, error), apply func(context.Context, int64) (store.Job, error)) {
+func (s *Server) ConfigureMachineAccess(status func(context.Context) (any, error), apply func(context.Context, int64, string) (store.Job, error)) {
 	s.machineAccess = true
 	s.machineNetwork = status
 	s.machineApply = apply
@@ -481,7 +482,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "Unable to read session.")
 		return
 	}
-	writeJSON(w, 200, bootstrapResponse{Authenticated: true, Username: session.Username, CSRFToken: session.CSRFToken, LoginAvailable: true, RenewLogin: !time.Now().Before(stored.BrowserRenewAt)})
+	writeJSON(w, 200, bootstrapResponse{Authenticated: true, Username: session.Username, CSRFToken: session.CSRFToken, LoginAvailable: true, RenewLogin: !time.Now().Before(stored.BrowserRenewAt), SessionExpiresAt: session.ExpiresAt.Unix()})
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {

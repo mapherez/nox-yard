@@ -71,9 +71,9 @@ func adoptionFiles(ctx context.Context, directory, content string, envFiles map[
 	if err != nil {
 		return "", err
 	}
-	files := map[string]string{"compose.yml": content}
-	for name, value := range envFiles {
-		files[name] = value
+	files, err := deploymentFiles(content, nil, envFiles)
+	if err != nil {
+		return "", err
 	}
 	names := make([]string, 0, len(files))
 	info, err := InspectSource(content)

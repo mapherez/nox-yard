@@ -25,6 +25,17 @@ func decodeManaged(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
+// The browser can opt out of removing unreferenced files during sync.
+type managedBrowserRequest struct {
+	managed.Request
+	KeepUnreferenced bool `json:"keepUnreferenced,omitempty"`
+}
+
+func (input managedBrowserRequest) request() managed.Request {
+	input.Request.KeepUnreferenced = input.KeepUnreferenced
+	return input.Request
+}
+
 func (s *Server) managedPreview(w http.ResponseWriter, r *http.Request) {
 	if !s.checkOrigin(w, r) || !s.requireSession(w, r, true) {
 		return
@@ -33,11 +44,11 @@ func (s *Server) managedPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "Managed projects are unavailable.")
 		return
 	}
-	var input managed.Request
+	var input managedBrowserRequest
 	if !decodeManaged(w, r, &input) {
 		return
 	}
-	preview, err := s.application.ComposePreview(r.Context(), input)
+	preview, err := s.application.ComposePreview(r.Context(), input.request())
 	if err != nil {
 		writeConfigurationError(w, http.StatusBadRequest, err.Error(), err)
 		return
@@ -53,11 +64,11 @@ func (s *Server) managedDeploy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "Managed projects are unavailable.")
 		return
 	}
-	var input managed.Request
+	var input managedBrowserRequest
 	if !decodeManaged(w, r, &input) {
 		return
 	}
-	job, err := s.application.ComposeSubmit(r.Context(), input)
+	job, err := s.application.ComposeSubmit(r.Context(), input.request())
 	if errors.Is(err, managed.ErrConflict) || errors.Is(err, store.ErrOperationConflict) {
 		writeError(w, http.StatusConflict, err.Error())
 		return

@@ -324,6 +324,12 @@ func interpolateDependency(ctx context.Context, name string, files map[string]st
 }
 
 func snapshotDependencies(ctx context.Context, s *FileSnapshot, fetch bool) error {
+	return resolveDependencies(ctx, s, fetch, nil)
+}
+
+// Sync may reuse a reviewed file only when the new dependency graph selects
+// it. Candidate uploads take precedence over the previous snapshot.
+func resolveDependencies(ctx context.Context, s *FileSnapshot, fetch bool, saved map[string]string) error {
 	if err := validateComposeControls(s.Files[".env"]); err != nil {
 		return err
 	}
@@ -347,6 +353,11 @@ func snapshotDependencies(ctx context.Context, s *FileSnapshot, fetch bool) erro
 	load := func(name string, required bool) error {
 		if !safeProjectFile(name) {
 			return ErrInvalidSource
+		}
+		if _, exists := s.Files[name]; !exists {
+			if content, available := saved[name]; available {
+				s.Files[name] = content
+			}
 		}
 		if _, exists := s.Files[name]; !exists && fetch {
 			files, err := readConfigurationFiles(ctx, s.Directory, []string{name})

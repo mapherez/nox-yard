@@ -27,6 +27,7 @@ import (
 var ErrConflict = errors.New("managed project conflict")
 
 type Request struct {
+	KeepUnreferenced   bool              `json:"-"`
 	InterpolationFiles *[]string         `json:"interpolationFiles,omitempty"`
 	Name               string            `json:"name"`
 	Profiles           []string          `json:"profiles,omitempty"`
@@ -48,6 +49,7 @@ type ProjectPreview struct {
 	Changes            []string `json:"changes"`
 	Mode               string   `json:"mode"`
 	AdoptionDir        string   `json:"adoptionDir,omitempty"`
+	selection          ComposeContext
 	filesFingerprint   string
 	runtimeFingerprint string
 	variables          map[string]string
@@ -108,8 +110,12 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 	if err != nil {
 		return ProjectPreview{}, Source{}, err
 	}
-	if isManaged {
-		storedProject, err = m.hydrateFileProject(ctx, storedProject)
+	if isManaged && (input.Mode == "copy" || input.Mode == "new" && (input.Source.Kind != "url" || storedProject.SourceURL == "")) {
+		return ProjectPreview{}, Source{}, fmt.Errorf("%w: project name %s is already in use. Choose a different project name", ErrConflict, input.Name)
+	}
+	var saved ComposeContext
+	if isManaged && input.Mode == "sync" {
+		storedProject, saved, err = m.hydrateDeployment(ctx, storedProject)
 		if err != nil {
 			return ProjectPreview{}, Source{}, err
 		}
@@ -139,23 +145,20 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 		if err != nil {
 			return ProjectPreview{}, Source{}, err
 		}
-		if base == "" && !external {
+		if base == "" && !external && !isManaged {
 			return ProjectPreview{}, Source{}, fmt.Errorf("%w: set the projects directory in Settings before creating a project", ErrInvalidSource)
 		}
 		if base != "" {
 			projectDir = path.Join(base, input.Name)
 		}
 	} else if input.Mode == "sync" {
-		old, found, err := m.data.ManagedProject(input.Name)
-		if err != nil {
-			return ProjectPreview{}, Source{}, err
+		if !isManaged {
+			return ProjectPreview{}, Source{}, fmt.Errorf("%w: sync requires an existing managed project", ErrConflict)
 		}
-		if found {
-			if old.ProjectDir == "" {
-				return ProjectPreview{}, Source{}, fmt.Errorf("%w: saved host project directory is missing; directory recovery is required before sync", ErrInvalidSource)
-			}
-			projectDir = old.ProjectDir
+		if storedProject.ProjectDir == "" {
+			return ProjectPreview{}, Source{}, fmt.Errorf("%w: saved host project directory is missing; directory recovery is required before sync", ErrInvalidSource)
 		}
+		projectDir = storedProject.ProjectDir
 	} else if input.Mode == "adopt" {
 		if !external {
 			return ProjectPreview{}, Source{}, fmt.Errorf("%w: no external project is available for adoption", ErrConflict)
@@ -177,17 +180,48 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 	if err != nil {
 		return ProjectPreview{}, Source{}, err
 	}
+	if isManaged && input.Mode == "new" && (source.URL == "" || storedProject.SourceURL != source.URL) {
+		return ProjectPreview{}, Source{}, fmt.Errorf("%w: project name %s is already in use. Choose a different project name", ErrConflict, input.Name)
+	}
 	source.YAML, err = prepareSuiteSource(source.YAML, m.suiteVolume)
 	if err != nil {
 		return ProjectPreview{}, Source{}, err
 	}
-	if input.Mode == "sync" && isManaged {
+	// A known source may depend on saved inputs. Return a choice only, with
+	// no confirmation token, until the operator explicitly requests Sync.
+	if input.Mode == "new" && isManaged {
+		matches, err := m.data.ManagedByURL(source.URL)
+		if err != nil {
+			return ProjectPreview{}, Source{}, err
+		}
+		choice := ProjectPreview{Preview: Preview{Name: input.Name, Services: []Service{}, Volumes: []string{}, Networks: []string{}, EnvFiles: []string{}}, SourceKind: source.Kind, SourceURL: source.URL, Mode: "new", Changes: []string{}, Duplicates: []string{}}
+		for _, match := range matches {
+			choice.Duplicates = append(choice.Duplicates, match.Name)
+		}
+		return choice, source, nil
+	}
+	selection := ComposeContext{Profiles: profileSelection(input.Profiles), EnvFiles: input.InterpolationFiles}
+	changes := []string{}
+	if input.Mode == "sync" {
+		if source.URL == "" || storedProject.SourceURL != source.URL {
+			return ProjectPreview{}, Source{}, fmt.Errorf("%w: sync requires the matching managed URL", ErrConflict)
+		}
+		selection = syncSelection(saved, input)
 		input.Variables, input.EnvFiles, err = syncInputs(storedProject, source.YAML, input.Variables, input.EnvFiles)
 		if err != nil {
 			return ProjectPreview{}, Source{}, err
 		}
 	}
-	preview, err := validateWithContext(ctx, input.Name, source, input.Variables, input.EnvFiles, projectDir, ComposeContext{Profiles: profileSelection(input.Profiles), EnvFiles: input.InterpolationFiles})
+	if input.Profiles != nil {
+		input.EnvFiles = materializedEnvironment(map[string]string{"COMPOSE_PROFILES": strings.Join(input.Profiles, ",")}, input.EnvFiles)
+	}
+	if input.Mode == "sync" {
+		changes, err = syncFileChanges(ctx, storedProject, selection, source.YAML, input.Variables, input.EnvFiles, input.KeepUnreferenced)
+		if err != nil {
+			return ProjectPreview{}, Source{}, err
+		}
+	}
+	preview, err := validateWithContext(ctx, input.Name, source, input.Variables, input.EnvFiles, projectDir, selection)
 	if err != nil {
 		return ProjectPreview{}, Source{}, err
 	}
@@ -202,21 +236,21 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 			}
 		}
 	}
-	result := ProjectPreview{Preview: preview, ProjectDir: projectDir, SourceKind: source.Kind, SourceURL: source.URL, Duplicates: []string{}, Changes: []string{}, Mode: input.Mode, ExternalMatch: external, AdoptionDir: adoptDir, runtimeFingerprint: runtimeSignature}
-	if input.Profiles != nil {
-		if input.EnvFiles == nil {
-			input.EnvFiles = map[string]string{}
-		}
-		input.EnvFiles[".env"] = materializedEnvironment(map[string]string{"COMPOSE_PROFILES": strings.Join(input.Profiles, ",")}, input.EnvFiles)[".env"]
+	result := ProjectPreview{Preview: preview, ProjectDir: projectDir, SourceKind: source.Kind, SourceURL: source.URL, Duplicates: []string{}, Changes: changes, selection: selection, Mode: input.Mode, ExternalMatch: external, AdoptionDir: adoptDir, runtimeFingerprint: runtimeSignature}
+	if input.Mode == "adopt" {
+		// The create-only comparison must see every byte the worker will write.
+		input.EnvFiles = materializedEnvironment(input.Variables, input.EnvFiles)
+		input.Variables = map[string]string{}
 	}
 	result.variables, result.envFiles = input.Variables, input.EnvFiles
 	if input.Mode == "sync" && isManaged {
 		encodedEnv, _ := json.Marshal(input.EnvFiles)
-		next := store.ManagedProject{YAML: source.YAML, EnvFilesJSON: string(encodedEnv), VariablesJSON: "{}"}
+		encodedVariables, _ := json.Marshal(input.Variables)
+		next := store.ManagedProject{YAML: source.YAML, EnvFilesJSON: string(encodedEnv), VariablesJSON: string(encodedVariables)}
 		if err := hostProjectFiles(ctx, projectDir, &storedProject, next, "check"); err != nil {
 			return ProjectPreview{}, Source{}, fmt.Errorf("%w: host source/environment files differ from the saved project; restore matching files before sync", ErrConflict)
 		}
-		result.filesFingerprint = fingerprint([]byte(storedProject.YAML + storedProject.EnvFilesJSON))
+		result.filesFingerprint = syncBaseline(storedProject, saved)
 	}
 	if source.URL != "" {
 		matches, err := m.data.ManagedByURL(source.URL)
@@ -226,7 +260,7 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 		for _, match := range matches {
 			result.Duplicates = append(result.Duplicates, match.Name)
 			if match.Name == input.Name && input.Mode == "sync" {
-				result.Changes = append(result.Changes, describeSourceChanges(ctx, input.Name, match, source, input.Variables, input.EnvFiles, projectDir, preview)...)
+				result.Changes = append(result.Changes, describeSourceChanges(ctx, input.Name, storedProject, saved, source, input.Variables, input.EnvFiles, projectDir, preview)...)
 			}
 		}
 	}
@@ -293,7 +327,7 @@ func (m *Manager) Preview(ctx context.Context, input Request) (ProjectPreview, S
 	return result, source, nil
 }
 
-func describeSourceChanges(ctx context.Context, name string, old store.ManagedProject, source Source, variables, envFiles map[string]string, projectDir string, next Preview) []string {
+func describeSourceChanges(ctx context.Context, name string, old store.ManagedProject, saved ComposeContext, source Source, variables, envFiles map[string]string, projectDir string, next Preview) []string {
 	changes := []string{}
 	if old.YAML != source.YAML {
 		changes = append(changes, "Compose YAML changed")
@@ -314,7 +348,7 @@ func describeSourceChanges(ctx context.Context, name string, old store.ManagedPr
 	if json.Unmarshal([]byte(old.VariablesJSON), &previousVariables) != nil || json.Unmarshal([]byte(old.EnvFilesJSON), &previousEnvFiles) != nil {
 		return changes
 	}
-	previous, err := Validate(ctx, name, Source{YAML: old.YAML}, previousVariables, previousEnvFiles, old.ProjectDir)
+	previous, err := validateWithContext(ctx, name, Source{YAML: old.YAML}, previousVariables, previousEnvFiles, old.ProjectDir, saved)
 	if err != nil {
 		return append(changes, "Previous configuration could not be compared")
 	}
@@ -409,7 +443,7 @@ func (m *Manager) Submit(ctx context.Context, input Request) (store.ManagedJob, 
 	if err != nil {
 		return store.ManagedJob{}, err
 	}
-	return m.enqueue(ctx, projectRecord, input.Mode, workerPayload{SuiteTargets: targets, Project: projectRecord, Context: ComposeContext{Profiles: profileSelection(input.Profiles), EnvFiles: input.InterpolationFiles}, RuntimeFingerprint: preview.runtimeFingerprint, FilesFingerprint: preview.filesFingerprint})
+	return m.enqueue(ctx, projectRecord, input.Mode, workerPayload{SuiteTargets: targets, Project: projectRecord, Context: preview.selection, RuntimeFingerprint: preview.runtimeFingerprint, FilesFingerprint: preview.filesFingerprint})
 }
 
 func composeCommand(ctx context.Context, name, content string, variables, envFiles map[string]string, hostProjectDir string, args ...string) error {

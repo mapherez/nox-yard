@@ -34,23 +34,37 @@ func (s *Service) scheduleProject(ctx context.Context, target string) (inventory
 	}
 	return inventory.Project{}, ErrUnavailable
 }
-func protectedSchedule(project inventory.Project) bool {
-	if yardProject(project) {
+func (s *Service) yardIdentity() (string, string) {
+	if updater, ok := s.Updates.(interface{ ScheduleIdentity() (string, string) }); ok {
+		return updater.ScheduleIdentity()
+	}
+	return "", ""
+}
+
+func (s *Service) yardProject(project inventory.Project) bool {
+	target, id := s.yardIdentity()
+	if id == "" || target != project.ID || !strings.HasPrefix(target, "compose:") {
 		return false
 	}
 	for _, item := range project.Containers {
-		if strings.HasPrefix(item.Name, "nox-yard-update-") {
+		if item.ID == id && item.Service == "nox-yard" {
 			return true
 		}
 	}
 	return false
 }
-func yardProject(project inventory.Project) bool {
-	if project.Name == "nox-yard" {
+
+func (s *Service) protectedSchedule(project inventory.Project) bool {
+	if s.yardProject(project) {
+		return false
+	}
+	// Do not hand a missing or unverified installation to a generic updater.
+	target, _ := s.yardIdentity()
+	if project.ID == target || project.ID == "compose:nox-yard" {
 		return true
 	}
 	for _, item := range project.Containers {
-		if item.Service == "nox-yard" {
+		if strings.HasPrefix(item.Name, "nox-yard-update-") {
 			return true
 		}
 	}
@@ -74,11 +88,11 @@ func (s *Service) ProjectSchedule(ctx context.Context, target string) (ScheduleS
 		result.Reason = "Project availability could not be verified."
 		return result, nil
 	}
-	if protectedSchedule(project) {
+	if s.protectedSchedule(project) {
 		result.Eligible = false
 		result.Reason = "Yard and helpers use their dedicated update path."
 	}
-	if yardProject(project) && (project.State != "running" || project.Health != "healthy") {
+	if s.yardProject(project) && (project.State != "running" || project.Health != "healthy") {
 		result.Eligible = false
 		result.Reason = "Yard must be running and healthy before enabling automatic updates."
 	}
@@ -121,7 +135,7 @@ func (s *Service) setProjectSchedule(ctx context.Context, target string, enabled
 		if err != nil {
 			return ScheduleStatus{}, err
 		}
-		if protectedSchedule(project) {
+		if s.protectedSchedule(project) {
 			return ScheduleStatus{}, ErrScheduleUnsupported
 		}
 		if err := s.assessAutomatic(ctx, project); err != nil {
@@ -150,7 +164,7 @@ func (s *Service) setProjectSchedule(ctx context.Context, target string, enabled
 	if _, err := s.Store.SetProjectScheduleAt(ctx, key, target, enabled, next, checkTime); err != nil {
 		return ScheduleStatus{}, err
 	}
-	if project, err := s.scheduleProject(ctx, target); err == nil && yardProject(project) {
+	if project, err := s.scheduleProject(ctx, target); err == nil && s.yardProject(project) {
 		settings, err := s.Store.SelfUpdateSettings()
 		if err != nil {
 			return ScheduleStatus{}, err
@@ -163,7 +177,7 @@ func (s *Service) setProjectSchedule(ctx context.Context, target string, enabled
 	return s.ProjectSchedule(ctx, target)
 }
 func (s *Service) assessAutomatic(ctx context.Context, project inventory.Project) error {
-	if yardProject(project) {
+	if s.yardProject(project) {
 		if project.State != "running" || project.Health != "healthy" {
 			return ErrScheduleUnsupported
 		}
@@ -171,7 +185,7 @@ func (s *Service) assessAutomatic(ctx context.Context, project inventory.Project
 	}
 	if controller, ok := s.Managed.(interface {
 		AssessFileAutomatic(context.Context, string) error
-	}); ok {
+	}); ok && strings.HasPrefix(project.ID, "compose:") {
 		if err := controller.AssessFileAutomatic(ctx, project.Name); !errors.Is(err, managed.ErrFilesMissing) {
 			return err
 		}
@@ -200,10 +214,10 @@ func (s *Service) RunScheduledUpdate(ctx context.Context, row store.ProjectSched
 	if err != nil {
 		return skip("Project is absent or Docker is unavailable; no automatic replacement was requested.")
 	}
-	if protectedSchedule(project) {
+	if s.protectedSchedule(project) {
 		return skip("Yard/helpers are protected from project auto-update.")
 	}
-	if yardProject(project) {
+	if s.yardProject(project) {
 		if updater, ok := s.Updates.(interface {
 			Scheduled(context.Context, store.ProjectSchedule, store.ScheduleOccurrence) error
 		}); ok {
@@ -217,7 +231,7 @@ func (s *Service) RunScheduledUpdate(ctx context.Context, row store.ProjectSched
 	ctx = store.WithSchedule(ctx, occurrence)
 	if controller, ok := s.Managed.(interface {
 		ScheduledFileUpdate(context.Context, string) (store.Job, error)
-	}); ok {
+	}); ok && strings.HasPrefix(project.ID, "compose:") {
 		_, err := controller.ScheduledFileUpdate(ctx, project.Name)
 		if !errors.Is(err, managed.ErrFilesMissing) {
 			if err != nil {

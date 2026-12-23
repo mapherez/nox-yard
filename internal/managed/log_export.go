@@ -14,8 +14,9 @@ import (
 
 // Every export uses the configured base, including externally located Compose
 // projects. Runtime working directories and browser-supplied paths are not used.
-func (m *Manager) ProjectLogExport(ctx context.Context, name string, content *string) (logexport.Status, error) {
-	if !logexport.ValidProjectName(name) {
+func (m *Manager) ProjectLogExport(ctx context.Context, projectID, name string, content *string) (logexport.Status, error) {
+	scope, valid := logexport.Scope(projectID, name)
+	if !valid {
 		return logexport.Status{}, fmt.Errorf("%w: invalid project directory", ErrInvalidSource)
 	}
 	base, err := m.ProjectsBase()
@@ -36,7 +37,7 @@ func (m *Manager) ProjectLogExport(ctx context.Context, name string, content *st
 	} else {
 		mode = "write"
 	}
-	args := helperCommandArgs("-i", "--network", "none", "--read-only", "--mount", mount, "--entrypoint", "nox-yard", image, "log-export-helper", mode, name, "create", time.Now().Format("2006-01-02-15-04"))
+	args := helperCommandArgs("-i", "--network", "none", "--read-only", "--mount", mount, "--entrypoint", "nox-yard", image, "log-export-helper", mode, name, projectID, time.Now().Format("2006-01-02-15-04"))
 	command := exec.CommandContext(ctx, "docker", args...)
 	if content != nil {
 		command.Stdin = strings.NewReader(*content)
@@ -49,8 +50,8 @@ func (m *Manager) ProjectLogExport(ctx context.Context, name string, content *st
 	if json.Unmarshal(output, &result) != nil {
 		return logexport.Status{}, fmt.Errorf("%w: invalid log export response", ErrConflict)
 	}
-	result.Directory = path.Join(base, name, "logs")
-	if stamp, _, valid := logexport.FileTime(result.Filename, time.Local); valid {
+	result.Directory = path.Join(base, name, "logs", scope)
+	if stamp, _, valid := logexport.FileTime(result.Filename, time.Local); valid && result.ExportedAt == "" {
 		result.ExportedAt = stamp.Format(time.RFC3339)
 	}
 	return result, nil

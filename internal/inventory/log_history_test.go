@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -72,6 +73,16 @@ func TestHistoryRejectsInvalidIntervalAndCursor(t *testing.T) {
 	for _, q := range []LogHistoryQuery{{Cursor: "invalid"}, {Since: "yesterday"}, {Since: "2026-10-29T00:00:00Z", Until: "2026-10-28T00:00:00Z"}} {
 		if _, err := ReadLogPage(t.Context(), r, "container", q); err == nil {
 			t.Fatal("invalid history input accepted", q)
+		}
+	}
+}
+
+func TestHistoryRejectsClockRegressionAtPageBoundary(t *testing.T) {
+	for _, count := range []int{999, 1000} {
+		r := &historyReader{data: strings.Repeat("2026-10-25T01:55:00Z first\n", count) + "2026-10-25T01:54:50Z backward\n2026-10-25T01:56:00Z next\n"}
+		page, err := ReadLogPage(t.Context(), r, "container", LogHistoryQuery{})
+		if !errors.Is(err, ErrLogTimestamps) || page.Next != "" {
+			t.Fatalf("after %d records: error %v, cursor %q", count, err, page.Next)
 		}
 	}
 }

@@ -28,6 +28,7 @@ type deploymentSnapshot struct {
 	OperationID       string
 	CandidateServices []string
 	Previous          *store.ManagedProject
+	PreviousContext   ComposeContext
 	Runtime           []container.InspectResponse
 	Definition        string
 	Candidate         string
@@ -201,21 +202,21 @@ func unchangedImages(model composeModel, runtime []container.InspectResponse, ta
 // Rollback is bounded to the same assessed source/runtime contract as adoption.
 // Reject drift and mixed replica state before replacing anything. Anonymous
 // volumes and unsupported settings must never be silently discarded.
-func (m *Manager) snapshotDeployment(ctx context.Context, project store.ManagedProject, runtime []container.InspectResponse) (*deploymentSnapshot, error) {
+func (m *Manager) snapshotDeployment(ctx context.Context, project store.ManagedProject, runtime []container.InspectResponse, selection ComposeContext) (*deploymentSnapshot, error) {
 	variables, files, err := projectEnvironment(project)
 	if err != nil {
 		return nil, err
 	}
-	context := ComposeContext{}
+
 	for _, item := range runtime {
-		if item.Config != nil {
+		if item.Config != nil && selection.Profiles == nil {
 			service := item.Config.Labels["com.docker.compose.service"]
-			if !slices.Contains(context.Services, service) {
-				context.Services = append(context.Services, service)
+			if !slices.Contains(selection.Services, service) {
+				selection.Services = append(selection.Services, service)
 			}
 		}
 	}
-	preview, err := validateWithContext(ctx, project.Name, Source{YAML: project.YAML}, variables, files, project.ProjectDir, context)
+	preview, err := validateWithContext(ctx, project.Name, Source{YAML: project.YAML}, variables, files, project.ProjectDir, selection)
 	if err != nil {
 		return nil, fmt.Errorf("previous Compose configuration cannot be validated; restore its saved source before updating")
 	}
@@ -274,7 +275,7 @@ func (m *Manager) snapshotDeployment(ctx context.Context, project store.ManagedP
 	if err == nil {
 		definition, err = definitionRuntimeSettings(definition, runtime)
 	}
-	return &deploymentSnapshot{Previous: &project, Runtime: runtime, Definition: definition}, err
+	return &deploymentSnapshot{Previous: &project, PreviousContext: selection, Runtime: runtime, Definition: definition}, err
 }
 
 func (m *Manager) saveDeployment(job store.Job, payload workerPayload, stage string) error {
@@ -437,9 +438,12 @@ func (m *Manager) deploy(ctx context.Context, job store.Job, payload workerPaylo
 			if err != nil || !found {
 				return finishFailure("Previous project metadata is unavailable.")
 			}
-			previous, err = m.hydrateFileProject(ctx, previous)
+			previous, saved, err := m.hydrateDeployment(ctx, previous)
 			if err != nil {
 				return finishFailure("Current project files could not be read.")
+			}
+			if job.Operation == "sync" && syncBaseline(previous, saved) != payload.FilesFingerprint {
+				return finishFailure("Host files or saved inputs changed since review. Review the sync again.")
 			}
 			if err := hostProjectFiles(ctx, project.ProjectDir, &previous, project, "check"); err != nil {
 				return finishFailure("Host project files changed or are missing; restore matching saved source/environment files and review again.")
@@ -448,7 +452,7 @@ func (m *Manager) deploy(ctx context.Context, job store.Job, payload workerPaylo
 			if err != nil || !matchesSourceImages(runtime, job.SourceImages) || (payload.RuntimeFingerprint != "" && adoptionRuntimeFingerprint(runtime) != payload.RuntimeFingerprint) {
 				return finishFailure("Existing containers changed before execution; review again.")
 			}
-			prepared, err := m.snapshotDeployment(ctx, previous, runtime)
+			prepared, err := m.snapshotDeployment(ctx, previous, runtime, saved)
 			if err != nil {
 				return finishFailure("Cannot safely replace this project: " + err.Error() + ".")
 			}
@@ -522,6 +526,9 @@ func (m *Manager) deploy(ctx context.Context, job store.Job, payload workerPaylo
 			}
 			m.cleanupDeployment(job, snapshot)
 			return nil
+		}
+		if job.Operation == "sync" && !m.syncUnchanged(ctx, project.Name, payload.FilesFingerprint) {
+			return finishFailure("Host files or saved inputs changed during pull. Review the sync again.")
 		}
 		if err := hostProjectFiles(ctx, project.ProjectDir, snapshot.Previous, project, "check"); err != nil {
 			return finishFailure("Host project files changed during pull; review again.")
@@ -598,6 +605,9 @@ func (m *Manager) deploy(ctx context.Context, job store.Job, payload workerPaylo
 		return finishFailure("Replacement image identities did not match the verified targets.")
 	}
 	if job.Operation == "sync" {
+		if !m.syncUnchanged(ctx, project.Name, payload.FilesFingerprint) {
+			return finishFailure("Host files or saved inputs changed during deployment. Review the sync again.")
+		}
 		snapshot.FileCommit = true
 		if err := m.saveDeployment(job, payload, "committing_files"); err != nil {
 			return err
@@ -690,19 +700,19 @@ func (m *Manager) rollbackDeployment(ctx context.Context, project store.ManagedP
 	if err != nil {
 		return err
 	}
-	context := ComposeContext{}
+	selection := snapshot.PreviousContext
 	targets := map[string]string{}
 	for _, item := range snapshot.Runtime {
 		if item.Config == nil {
 			return ErrInvalidSource
 		}
 		name := item.Config.Labels["com.docker.compose.service"]
-		if !slices.Contains(context.Services, name) {
-			context.Services = append(context.Services, name)
+		if selection.Profiles == nil && !slices.Contains(selection.Services, name) {
+			selection.Services = append(selection.Services, name)
 		}
 		targets[name] = item.Image
 	}
-	preview, err := validateWithContext(ctx, project.Name, Source{YAML: snapshot.Previous.YAML}, variables, files, project.ProjectDir, context)
+	preview, err := validateWithContext(ctx, project.Name, Source{YAML: snapshot.Previous.YAML}, variables, files, project.ProjectDir, selection)
 	if err != nil {
 		return fmt.Errorf("previous source could not be verified")
 	}
@@ -740,7 +750,7 @@ func (m *Manager) reconcileDeployment(ctx context.Context, job store.Job, payloa
 	if err != nil {
 		return err
 	}
-	preview, err := Validate(ctx, project.Name, Source{YAML: project.YAML}, variables, files, project.ProjectDir)
+	preview, err := validateWithContext(ctx, project.Name, Source{YAML: project.YAML}, variables, files, project.ProjectDir, payload.Context)
 	if err != nil {
 		return err
 	}
@@ -755,7 +765,7 @@ func (m *Manager) reconcileDeployment(ctx context.Context, job store.Job, payloa
 		return err
 	}
 	if err := hostProjectFiles(ctx, project.ProjectDir, snapshot.Previous, project, "verified"); err != nil {
-		if job.Operation != "sync" || snapshot.FileCommit {
+		if job.Operation != "sync" || snapshot.FileCommit || !m.syncUnchanged(ctx, project.Name, payload.FilesFingerprint) {
 			return store.ErrJobChanged
 		}
 		// Healthy replacement completed before worker loss. Finish a still-pristine

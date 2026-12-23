@@ -87,11 +87,23 @@ func (s *Server) machineSettingsGet(w http.ResponseWriter, r *http.Request) {
 	}{settings, settings.MCPEnabled && s.mcpListening.Load(), network})
 }
 
+// Both callers validate the browser origin before decoding confirmation.
+// Bind the promise of unchanged public access to that exact origin.
+func confirmedNetworkOrigin(r *http.Request, confirmed bool) string {
+	if !confirmed {
+		return ""
+	}
+	return r.Header.Get("Origin")
+}
+
 func (s *Server) machineSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if !s.checkOrigin(w, r) || !s.requireSession(w, r, true) {
 		return
 	}
-	var input store.MachineSettings
+	var input struct {
+		store.MachineSettings
+		ConfirmPublicOrigin bool `json:"confirmPublicOrigin,omitempty"`
+	}
 	if !decodeJSON(w, r, &input) {
 		return
 	}
@@ -100,7 +112,7 @@ func (s *Server) machineSettingsPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "Machine settings are unavailable.")
 		return
 	}
-	settings, err := s.store.SaveMachineSettings(input)
+	settings, err := s.store.SaveMachineSettings(input.MachineSettings)
 	if err != nil {
 		status := 400
 		if err == store.ErrJobChanged || err == store.ErrOperationConflict {
@@ -110,7 +122,7 @@ func (s *Server) machineSettingsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if settings.AutoApply && before.Network != settings.Network && s.machineApply != nil {
-		if _, err := s.machineApply(r.Context(), settings.Revision); err != nil {
+		if _, err := s.machineApply(r.Context(), settings.Revision, confirmedNetworkOrigin(r, input.ConfirmPublicOrigin)); err != nil {
 			writeJSON(w, 200, map[string]any{"settings": settings, "applyError": "Settings saved. Automatic application could not start; review and use Apply now."})
 			return
 		}
@@ -161,8 +173,9 @@ func (s *Server) machineApplyNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Revision int64 `json:"revision"`
-		Confirm  bool  `json:"confirm"`
+		Revision            int64 `json:"revision"`
+		ConfirmPublicOrigin bool  `json:"confirmPublicOrigin,omitempty"`
+		Confirm             bool  `json:"confirm"`
 	}
 	if !decodeJSON(w, r, &input) {
 		return
@@ -175,7 +188,7 @@ func (s *Server) machineApplyNow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "Automatic recreation is unavailable.")
 		return
 	}
-	job, err := s.machineApply(r.Context(), input.Revision)
+	job, err := s.machineApply(r.Context(), input.Revision, confirmedNetworkOrigin(r, input.ConfirmPublicOrigin))
 	if err != nil {
 		writeError(w, 409, err.Error())
 		return

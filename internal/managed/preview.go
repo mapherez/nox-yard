@@ -138,7 +138,11 @@ func (s *modelService) UnmarshalJSON(data []byte) error {
 // Variables lists Compose interpolation names without sending their values back
 // to the browser. Compose itself remains authoritative during validation.
 func Variables(content string) []Variable {
-	values, _ := nativeVariables(context.Background(), content)
+	values, err := nativeVariables(context.Background(), content)
+	// A local include can defer discovery until dependencies are supplied.
+	if err != nil {
+		return []Variable{}
+	}
 	return values
 }
 
@@ -161,8 +165,10 @@ func validateWithContext(ctx context.Context, name string, source Source, variab
 			return Preview{}, fmt.Errorf("%w: invalid interpolation variable name", ErrInvalidSource)
 		}
 	}
-	files := materializedEnvironment(variables, envFiles)
-	files["compose.yml"] = source.YAML
+	files, err := deploymentFiles(source.YAML, variables, envFiles)
+	if err != nil {
+		return Preview{}, err
+	}
 	snapshot := FileSnapshot{Name: name, Directory: hostProjectDir, ComposeFiles: []string{"compose.yml"}, Files: files}
 	snapshot.Context = configuration
 	if err := snapshotDependencies(ctx, &snapshot, false); err != nil {
@@ -187,6 +193,17 @@ func validateWithContext(ctx context.Context, name string, source Source, variab
 	preview := Preview{Name: name, Services: []Service{}, Volumes: []string{}, Networks: []string{}, EnvFiles: []string{}}
 	preview.model = model
 	preview.model.ActiveServices = snapshot.ActiveServices
+	if len(expectedServices(preview.model)) == 0 {
+		if len(snapshot.AvailableProfiles) > 0 {
+			return Preview{}, fmt.Errorf("%w: no active services to deploy. Check replicas and active profiles. Available profiles include %s", ErrInvalidSource, strings.Join(snapshot.AvailableProfiles, ", "))
+		}
+		return Preview{}, fmt.Errorf("%w: no active services to deploy. Check service replicas", ErrInvalidSource)
+	}
+	if claims, err := desiredHostPorts(preview.model); err != nil {
+		return Preview{}, err
+	} else if err := compareHostPorts(name, claims, nil); err != nil {
+		return Preview{}, err
+	}
 	preview.resolved = append(json.RawMessage(nil), output...)
 	info, _ := InspectSource(source.YAML)
 	for _, file := range info.EnvFiles {
@@ -204,20 +221,35 @@ func validateWithContext(ctx context.Context, name string, source Source, variab
 		}
 		item := Service{Name: name, Image: service.Image, Ports: []string{}, Volumes: []string{}, Networks: []string{}}
 		for _, port := range service.Ports {
-			item.Ports = append(item.Ports, fmt.Sprintf("%s:%d/%s", port.Published, port.Target, port.Protocol))
+			binding := port.Published
+			if binding == "" || binding == "0" {
+				binding = "auto"
+			}
+			if port.HostIP != "" {
+				host := port.HostIP
+				if strings.Contains(host, ":") {
+					host = "[" + host + "]"
+				}
+				binding = host + ":" + binding
+			}
+			item.Ports = append(item.Ports, fmt.Sprintf("%s:%d/%s", binding, port.Target, port.Protocol))
 		}
 		for _, volume := range service.Volumes {
 			if volume.Type != "bind" && volume.Type != "volume" && volume.Type != "tmpfs" {
 				return Preview{}, fmt.Errorf("%w: service %s uses an unsupported mount", ErrInvalidSource, name)
 			}
-			if volume.Type == "tmpfs" {
-				item.Volumes = append(item.Volumes, "tmpfs:"+volume.Target)
-				continue
+			access := "rw"
+			if volume.ReadOnly {
+				access = "ro"
 			}
 			if volume.Type == "bind" && strings.HasPrefix(volume.Source, "~") {
 				return Preview{}, fmt.Errorf("%w: service %s needs an absolute host bind path or a path relative to its project directory; tilde bind paths are unsupported", ErrInvalidSource, name)
 			}
-			item.Volumes = append(item.Volumes, volume.Source+":"+volume.Target)
+			mount := volume.Type + ":"
+			if volume.Source != "" {
+				mount += volume.Source + ":"
+			}
+			item.Volumes = append(item.Volumes, mount+volume.Target+":"+access)
 		}
 		for _, tmpfs := range service.Tmpfs {
 			item.Volumes = append(item.Volumes, "tmpfs:"+tmpfs)

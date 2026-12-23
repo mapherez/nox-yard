@@ -2,6 +2,7 @@
 async (page) => {
   await page.unrouteAll({ behavior: "wait" });
   const errors = [];
+  let renewal = false;
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(() => {
     window.configurationStreams = [];
@@ -67,6 +68,7 @@ async (page) => {
       containers: [container(yardID, "nox-yard")],
     },
   ];
+  let pendingSave, resumeSave;
   let writes = 0,
     failOnce = true,
     currentValue = "running-value",
@@ -91,14 +93,23 @@ async (page) => {
         content: reveal ? "TOKEN=" + currentValue + "\nOTHER=keep\n" : "",
       },
     ],
-    variables: [{ name: "TOKEN", service: "web", value: reveal ? currentValue : "", pending }],
+    variables: [
+      { name: "TOKEN", service: "web", value: reveal ? currentValue || undefined : "", pending },
+    ],
   });
-  await page.route("**/api/**", (route) => {
+  await page.route("**/api/**", async (route) => {
     const request = route.request(),
       path = new URL(request.url()).pathname;
     if (path === "/api/bootstrap")
       return route.fulfill({
-        json: { authenticated: true, needsSetup: false, username: "owner", csrfToken: "fixture" },
+        json: {
+          authenticated: true,
+          needsSetup: false,
+          username: "owner",
+          csrfToken: "fixture",
+          renewLogin: renewal,
+          sessionExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        },
       });
     if (path === "/api/projects/events")
       return route.fulfill({
@@ -179,6 +190,7 @@ async (page) => {
           json: { error: "Files changed. Reload before saving." },
         });
       }
+      if (pendingSave) await pendingSave;
       writes++;
       if (body.variable) {
         if (body.variable !== "TOKEN" || body.service !== "web")
@@ -298,6 +310,18 @@ async (page) => {
   await accordion.locator("summary").click();
   const draftYaml = drawer.getByLabel("compose.yaml", { exact: true });
   await draftYaml.fill(compose + "# unsaved draft\n");
+  renewal = true;
+  await page.clock.fastForward(3_600_000);
+  const renewalDialog = page.getByRole("dialog", { name: "Renew your sign-in?" });
+  await renewalDialog.getByText(/current server session expires/).waitFor();
+  await renewalDialog.getByRole("button", { name: "Keep editing" }).click();
+  if (
+    (await draftYaml.inputValue()) !== compose + "# unsaved draft\n" ||
+    (await field.inputValue()) !== "changed-value" ||
+    writes !== 0
+  )
+    throw Error("Session renewal changed drafts");
+  renewal = false;
   const envFile = drawer.getByLabel("app.env", { exact: true });
   const envText = await envFile.inputValue();
   await envFile.press("ControlOrMeta+a");
@@ -593,6 +617,10 @@ async (page) => {
   await drawer.getByRole("button", { name: /web web-1 running/ }).click();
   await drawer.getByRole("button", { name: "Edit TOKEN", exact: true }).click();
   await field.fill("explicitly-discarded");
+  await drawer.getByRole("button", { name: "Back to project" }).click();
+  await keepEditing();
+  if ((await field.inputValue()) !== "explicitly-discarded")
+    throw Error("Back lost the inline draft");
   if (
     await drawer
       .getByText("Editing configuration. Use the close button to leave this drawer.", {
@@ -645,6 +673,54 @@ async (page) => {
   await expectClosed("reverted env file");
   if ((await unsaved.isVisible()) || writes !== 2)
     throw Error("Reverted drafts prompted or discard confirmation wrote configuration");
+  currentValue = "";
+  await page.getByRole("button", { name: /Managed Compose running sample/ }).click();
+  const clock = drawer.locator('input[type="time"]');
+  await clock.fill("17:45");
+  await drawer.getByRole("button", { name: /web web-1 running/ }).click();
+  await keepEditing();
+  if ((await clock.inputValue()) !== "17:45") throw Error("Navigation lost schedule edit");
+  await clock.fill("03:00");
+  await drawer.getByRole("button", { name: /web web-1 running/ }).click();
+  await drawer.getByRole("button", { name: "Edit TOKEN", exact: true }).click();
+  if ((await field.inputValue()) !== "")
+    throw Error("Empty saved value was replaced by the running value");
+  await drawer.getByRole("button", { name: "Cancel editing TOKEN" }).click();
+  await accordion.locator("summary").click();
+  const local = compose + "# local\n";
+  await yaml.fill(local);
+  await drawer.getByRole("tab", { name: "Logs" }).click();
+  await keepEditing();
+  await envFile.fill("KEY=other\n");
+  await drawer.getByRole("button", { name: "Cancel edits to app.env" }).click();
+  if ((await yaml.inputValue()) !== local) throw Error("Cancel cleared another file");
+  const saveFile = yaml
+    .locator("xpath=ancestor::form")
+    .getByRole("button", { name: "Save", exact: true });
+  failOnce = true;
+  await saveFile.click();
+  await drawer.getByRole("button", { name: "Reload files" }).waitFor();
+  compose += "# host\n";
+  writes++;
+  await drawer.getByRole("button", { name: "Reload files" }).click();
+  const host = drawer.getByLabel("Current host version of compose.yaml");
+  if (
+    (await host.inputValue()) !== compose ||
+    (await yaml.inputValue()) !== local ||
+    !(await saveFile.isDisabled())
+  )
+    throw Error("Stale draft accepted a new fingerprint");
+  await yaml.fill(compose + "# merged\n");
+  await drawer.getByRole("button", { name: "Use my draft over this version" }).click();
+  pendingSave = new Promise((resolve) => {
+    resumeSave = resolve;
+  });
+  await saveFile.click();
+  if (await yaml.isEditable()) throw Error("The in-flight editor still accepts changes");
+  resumeSave();
+  await drawer.getByText("Saved. Use Recreate to apply the changes.", { exact: true }).waitFor();
+  if (!compose.includes("# host\n# merged") || writes !== 4)
+    throw Error("Merged draft was not saved once");
   if (errors.length) throw Error(errors.join("\n"));
   return "PASS: shared unsaved-changes confirmation protects env, Compose and env-file drafts through backdrop, Escape, touch, native close and close button; No preserves, Yes discards without saving; unchanged/reverted fields close directly; clipboard and live refresh preserved";
 };

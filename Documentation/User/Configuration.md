@@ -28,7 +28,7 @@ Set `NOX_PUBLIC_URL` to the exact external origin, for example `https://yard.exa
 
 ## Projects directory
 
-Set **Projects directory** in Settings to an existing absolute directory on the Docker host. New deployments use `BASE/PROJECT_NAME/compose.yml`, with log exports in `BASE/PROJECT_NAME/logs`. For projects outside that base, exports use a project-named directory under the configured base; standalone containers use their container name.
+Set **Projects directory** in Settings to an existing absolute directory on the Docker host. New deployments use `BASE/PROJECT_NAME/compose.yml`, with log exports in `BASE/PROJECT_NAME/logs/compose`. External projects use the same export location. Standalone exports go in `BASE/CONTAINER_NAME/logs/container-FULL_ID`. Older exports remain in the parent `logs` directory.
 
 Existing Docker workloads are discovered regardless of this setting. Changing the directory does not move existing projects.
 
@@ -50,7 +50,10 @@ MCP can explicitly allow anonymous access with the selected permissions. The Con
 
 Saving a binding or port change marks it **pending**. Select **Apply now** to recreate Yard with the current image and check its health and actual bindings. Automatic application is optional. This requires a supported Compose installation with accessible source files.
 
-If this changes the browser-facing Yard origin, update `NOX_PUBLIC_URL` and recreate the Auth setup/service with Compose so the approved callback matches. A reverse proxy can keep the canonical browser URL unchanged while the upstream port changes. Reconnect at the configured canonical address. This operation changes networking; it does not upgrade Yard.
+When the Yard web binding changes, the confirmation asks whether the public URL will change. This also applies when automatic recreation is enabled.
+
+- If you connect directly and need a new address or port, select **Yes** and cancel the network-only operation. Set `NOX_PUBLIC_URL` and the new port in the host configuration. Recreate `auth-setup` and `nox-yard` together with Compose so NoX Login registers the new callback. Sign in at the new URL.
+- If the public URL stays the same, select **No** only after confirming that it can reach the new binding. For a reverse proxy, update the upstream address as needed. Reconnect at the existing public URL.
 
 For tool and endpoint contracts, see [MCP](../Developer/MCP.md) and [Control API](../Developer/Control-API.md).
 

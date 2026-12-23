@@ -31,11 +31,12 @@ export function getMachineStatus(signal?: AbortSignal): Promise<MachineStatus> {
 export function saveMachineSettings(
   settings: MachineSettings,
   csrfToken: string,
+  confirmPublicOrigin = false,
 ): Promise<{ settings: MachineSettings; applyError?: string }> {
   return request("/api/machine", {
     method: "PUT",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-    body: JSON.stringify(settings),
+    body: JSON.stringify({ ...settings, ...(confirmPublicOrigin ? { confirmPublicOrigin } : {}) }),
   });
 }
 export function rotateMachineToken(revoke: boolean, csrfToken: string): Promise<{ token: string }> {
@@ -48,11 +49,19 @@ export function rotateMachineToken(revoke: boolean, csrfToken: string): Promise<
 export function getMachineTokenHistory(): Promise<TokenEvent[]> {
   return request("/api/machine/token/history");
 }
-export function applyMachineNetwork(revision: number, csrfToken: string): Promise<ManagedJob> {
+export function applyMachineNetwork(
+  revision: number,
+  csrfToken: string,
+  confirmPublicOrigin = false,
+): Promise<ManagedJob> {
   return request("/api/machine/apply", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-    body: JSON.stringify({ revision, confirm: true }),
+    body: JSON.stringify({
+      revision,
+      confirm: true,
+      ...(confirmPublicOrigin ? { confirmPublicOrigin } : {}),
+    }),
   });
 }
 
@@ -69,6 +78,7 @@ export type Bootstrap = {
   loginAvailable?: boolean;
   loginReason?: string;
   renewLogin?: boolean;
+  sessionExpiresAt?: number;
 };
 
 export type Container = {
@@ -135,6 +145,7 @@ export type ManagedSource = {
 };
 
 export type ManagedRequest = {
+  keepUnreferenced?: boolean;
   interpolationFiles?: string[];
   profiles?: string[];
   name: string;
@@ -178,6 +189,16 @@ export type ImageIdentity = {
 
 export type RecreatePreview = {
   fingerprint: string;
+  services?: {
+    name: string;
+    image: string;
+    imageID?: string;
+    platform?: string;
+    current: number;
+    replicas: number;
+    start: boolean;
+    oneShot?: boolean;
+  }[];
   items: {
     id: string;
     name: string;
@@ -294,6 +315,7 @@ export type ManagedSettings = { projectsBase: string };
 
 export type ProjectConfiguration = {
   contextRevision?: number;
+  refreshWarning?: string;
   interpolationFiles?: string[];
   composeFiles?: string[];
   profiles?: string[];
@@ -303,7 +325,7 @@ export type ProjectConfiguration = {
   directory?: string;
   fingerprint: string;
   files: { path: string; content: string; compose: boolean; missing?: boolean }[];
-  variables: { name: string; service: string; value?: string; pending: boolean }[];
+  variables: { name: string; service: string; value?: string; unset?: boolean; pending: boolean }[];
 };
 export type ConfigurationEdit = {
   fingerprint: string;

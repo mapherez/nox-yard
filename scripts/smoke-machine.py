@@ -256,10 +256,21 @@ try:
     settings = save(network=desired)
     assert api("/api/machine")["networkStatus"]["pending"]
     assert current()["Id"] == original
+    # The public URL is direct. A network-only worker cannot register the
+    # replacement login callback. Keep this origin and apply just the MCP port.
+    status, rejected = request(
+        origin,
+        "/api/machine/apply",
+        {"revision": settings["revision"], "confirm": True},
+        browser=True,
+    )
+    assert status == 409 and "auth-setup" in rejected["error"], rejected
+    assert current()["Id"] == original
+    desired["yard"]["port"] = web_port
+    settings = save(network=desired)
     accepted = api(
         "/api/machine/apply", {"revision": settings["revision"], "confirm": True}
     )
-    origin = "http://127.0.0.1:" + str(requested_web_port)
     result = wait(lambda: finished(accepted["id"]), "network worker", 160)
     assert result["status"] == "succeeded" and result["outcome"] == "applied", result
     mcp_port = requested_port

@@ -154,20 +154,39 @@ export function RecreateConfirmation({
           )}
           {preview && (
             <>
-              <p>
-                Replacement order:{" "}
-                {preview.order.map((service, index) => (
-                  <span key={service}>
-                    {index > 0 && (
-                      <>
-                        {" "}
-                        <i className="ph-bold ph-arrow-right" aria-hidden="true" />{" "}
-                      </>
-                    )}
-                    {service}
-                  </span>
-                ))}
-              </p>
+              {preview.services?.length ? (
+                <>
+                  <p>Affected services</p>
+                  <ul className={styles.removalList} aria-label="Affected services">
+                    {preview.services.map((plan) => (
+                      <li key={plan.name} className={styles.removalItem}>
+                        <strong>
+                          {plan.name}
+                          {plan.current === 0 && " · New service"}
+                        </strong>
+                        <code>{plan.image}</code>
+                        {plan.imageID && (
+                          <code>
+                            {plan.platform} · {plan.imageID}
+                          </code>
+                        )}
+                        <p>
+                          {plan.current !== plan.replicas && <>{plan.current} → </>}
+                          {plan.replicas} {plan.replicas === 1 ? "replica" : "replicas"} ·{" "}
+                          {!plan.start
+                            ? "Keep stopped"
+                            : plan.oneShot
+                              ? "Run to completion"
+                              : "Start"}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                  {preview.items.length > 0 && <p>Current containers</p>}
+                </>
+              ) : (
+                <p>Affected containers · {[...new Set(preview.order)].join(", ")}</p>
+              )}
               <ul className={styles.removalList} aria-label="Containers to preserve">
                 {preview.items.map((item) => (
                   <li key={item.id} className={styles.removalItem}>

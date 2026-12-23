@@ -181,7 +181,11 @@ async (originalPage) => {
           status: request.method() === "POST" ? 201 : 200,
           json: {
             available: true,
-            directory: "/srv/projects/" + name + "/logs",
+            directory:
+              "/srv/projects/" +
+              name +
+              "/logs/" +
+              (name === "standalone" ? "container-" + ids[3] : "compose"),
             ...saved.get(name),
           },
         });
@@ -429,7 +433,7 @@ async (originalPage) => {
     await exportButton.click();
     const confirm = page.getByRole("dialog", { name: "Save current log?", exact: true });
     await confirm
-      .getByText("/srv/projects/single/logs/YYYY-MM-DD-HH-mm.txt", { exact: true })
+      .getByText("/srv/projects/single/logs/compose/YYYY-MM-DD-HH-mm.txt", { exact: true })
       .waitFor();
     await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
     if (exports) throw Error("Canceled export saved a file");
@@ -478,12 +482,14 @@ async (originalPage) => {
     await standalone.getByRole("tab", { name: "Logs", exact: true }).click();
     await standalone.getByRole("button", { name: "Export log", exact: true }).click();
     await confirm
-      .getByText("/srv/projects/standalone/logs/YYYY-MM-DD-HH-mm.txt", { exact: true })
+      .getByText(`/srv/projects/standalone/logs/container-${ids[3]}/YYYY-MM-DD-HH-mm.txt`, {
+        exact: true,
+      })
       .waitFor();
     await confirm.getByRole("button", { name: "Save log", exact: true }).click();
     await confirm.waitFor({ state: "hidden" });
     if (!saved.has("standalone"))
-      throw Error("Standalone export did not use its base/name/logs destination");
+      throw Error("Standalone export did not use its container directory");
     if (errors.length) throw Error(errors.join("\n"));
     console.log(
       "PASS: responsive overlay navigation with real touch swipe, keyboard focus and desktop preference preservation; uniform drawer sizes, centered Phosphor close, emphasized tabs, consistent Compose entry, row-major ports, private env values, full-height logs/terminal, literal highlighted search and confirmed plain-text host export with retry/persistence",

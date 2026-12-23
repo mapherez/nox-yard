@@ -47,10 +47,25 @@ type Item struct {
 	Preserved   []string `json:"preserved"`
 	Environment []string `json:"environment"`
 }
+
+// ServicePlan describes the resolved file-backed operation. The HTTP adapter
+// exposes it alongside the existing container details and stable MCP contract.
+type ServicePlan struct {
+	Name     string `json:"name"`
+	Image    string `json:"image"`
+	ImageID  string `json:"imageID,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	Current  int    `json:"current"`
+	Replicas int    `json:"replicas"`
+	Start    bool   `json:"start"`
+	OneShot  bool   `json:"oneShot,omitempty"`
+}
+
 type Preview struct {
-	Fingerprint string   `json:"fingerprint"`
-	Items       []Item   `json:"items"`
-	Order       []string `json:"order"`
+	Services    []ServicePlan `json:"-"`
+	Fingerprint string        `json:"fingerprint"`
+	Items       []Item        `json:"items"`
+	Order       []string      `json:"order"`
 }
 type entry struct {
 	Old         container.InspectResponse

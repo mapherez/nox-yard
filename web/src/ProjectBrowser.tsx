@@ -100,6 +100,8 @@ export function ProjectBrowser({
   const alphabetical = [...(projects ?? [])].sort(
     (a, b) => collator.compare(a.name, b.name) || a.id.localeCompare(b.id),
   );
+  const sortOptions: Preferences["sort"][] = ["asc", "desc"];
+  if (preferences.order.length) sortOptions.push("manual");
   const positions = new Map(preferences.order.map((id, index) => [id, index]));
   const ordered =
     preferences.sort === "manual"
@@ -162,11 +164,11 @@ export function ProjectBrowser({
 
   useEffect(() => {
     if (!menuOpen) return;
-    menuRef.current
-      ?.querySelector<HTMLButtonElement>(
-        "[role=menuitemradio][aria-checked=true], [role=menuitemradio]",
-      )
-      ?.focus();
+    const menu = menuRef.current;
+    (
+      menu?.querySelector<HTMLButtonElement>("[role=menuitemradio][aria-checked=true]") ??
+      menu?.querySelector<HTMLButtonElement>("[role=menuitemradio]")
+    )?.focus();
     const dismiss = (event: globalThis.PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
     };
@@ -552,7 +554,7 @@ export function ProjectBrowser({
                   role="menu"
                   aria-label="Sort projects"
                 >
-                  {(["asc", "desc"] as const).map((sort) => (
+                  {sortOptions.map((sort) => (
                     <button
                       key={sort}
                       type="button"
@@ -563,15 +565,25 @@ export function ProjectBrowser({
                         setMenuOpen(false);
                         sortButtonRef.current?.focus();
                         setAnnouncement(
-                          sort === "asc" ? "Projects sorted A to Z." : "Projects sorted Z to A.",
+                          sort === "manual"
+                            ? "Manual project order restored."
+                            : sort === "asc"
+                              ? "Projects sorted A to Z."
+                              : "Projects sorted Z to A.",
                         );
                       }}
                     >
                       <i
-                        className={`ph-bold ${sort === "asc" ? "ph-sort-ascending" : "ph-sort-descending"}`}
+                        className={`ph-bold ${sort === "manual" ? "ph-dots-six-vertical" : sort === "asc" ? "ph-sort-ascending" : "ph-sort-descending"}`}
                         aria-hidden="true"
                       />
-                      <span>{sort === "asc" ? "Name: A to Z" : "Name: Z to A"}</span>
+                      <span>
+                        {sort === "manual"
+                          ? "Manual order"
+                          : sort === "asc"
+                            ? "Name: A to Z"
+                            : "Name: Z to A"}
+                      </span>
                       {preferences.sort === sort && (
                         <i className="ph-bold ph-check" aria-hidden="true" />
                       )}

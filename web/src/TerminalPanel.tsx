@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { notifySessionExpired, type Project } from "./api";
 import styles from "./App.module.css";
+import { MissingContainer } from "./MissingContainer";
 
 type TerminalStatus = "connecting" | "connected" | "exited" | "error";
 
@@ -19,16 +20,10 @@ export function TerminalPanel({
   onSelectContainer: (id: string) => void;
 }) {
   const [selectedID, setSelectedID] = useState(
-    project.containers.find(
-      (item) =>
-        item.id === preferredContainerID &&
-        item.state === "running" &&
-        item.terminalAvailable !== false,
-    )?.id ||
+    preferredContainerID ||
       project.containers.find(
         (item) => item.state === "running" && item.terminalAvailable !== false,
       )?.id ||
-      preferredContainerID ||
       project.containers[0]?.id ||
       "",
   );
@@ -186,7 +181,17 @@ export function TerminalPanel({
   }, [selectedID, retryKey, csrfToken, container?.state, container?.terminalAvailable]);
 
   if (!container)
-    return <p className={styles.detailSummary}>No containers are available for a terminal.</p>;
+    return (
+      <MissingContainer
+        project={project}
+        onSelect={(id) => {
+          setSelectedID(id);
+          onSelectContainer(id);
+          setStatus("connecting");
+          setMessage("");
+        }}
+      />
+    );
 
   return (
     <section className={styles.terminalPanel} aria-label="Container terminal">

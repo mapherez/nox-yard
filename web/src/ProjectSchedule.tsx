@@ -7,11 +7,15 @@ export function ProjectSchedule({
   revision,
   csrfToken,
   onChanged,
+  onDirtyChange,
+  readOnly,
 }: {
   target: string;
   revision: string;
   csrfToken: string;
   onChanged: () => void;
+  onDirtyChange: (dirty: boolean) => void;
+  readOnly: boolean;
 }) {
   const id = useId();
   const [status, setStatus] = useState<ProjectScheduleStatus | null>(null);
@@ -50,7 +54,7 @@ export function ProjectSchedule({
     };
   }, [target, revision, retry]);
   async function save() {
-    if (!status) return;
+    if (!status || saving || readOnly) return;
     savingRef.current = true;
     request.current++;
     setSaving(true);
@@ -77,13 +81,25 @@ export function ProjectSchedule({
   }
   const enabled = draft ?? status?.enabled ?? false;
   const checkTime = draftTime ?? status?.time ?? "03:00";
-  const changed = status && (enabled !== status.enabled || checkTime !== status.time);
+  const changed =
+    status &&
+    ((draft !== null && draft !== status.enabled) ||
+      (draftTime !== null && draftTime !== status.time));
+  useEffect(() => {
+    onDirtyChange(Boolean(changed));
+    return () => onDirtyChange(false);
+  }, [changed, onDirtyChange]);
   function timestamp(value: number) {
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short",
-      timeZone: status?.timezone,
-    }).format(new Date(value * 1000));
+    const date = new Date(value * 1000);
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: status?.timezone,
+      }).format(date);
+    } catch {
+      return date.toUTCString();
+    }
   }
   return (
     <section className={styles.panel}>
@@ -143,7 +159,7 @@ export function ProjectSchedule({
               <button
                 type="submit"
                 aria-label="Save automatic updates"
-                disabled={saving || !changed}
+                disabled={readOnly || saving || !changed}
               >
                 <i className="ph-bold ph-check" aria-hidden="true" />
                 Save

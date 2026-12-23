@@ -156,8 +156,11 @@ func TestRemovalKeepsResourcesUsedByAnotherContainer(t *testing.T) {
 		case request.Method == http.MethodGet && path == "/networks":
 			return dockerResponse(200, `[{"Id":"network-1","Name":"sample_default","Labels":{"com.docker.compose.project":"sample"}}]`), nil
 		case request.Method == http.MethodPost && path == "/containers/"+targetID+"/stop":
-			return dockerResponse(204, ""), nil
+			return dockerResponse(409, `{"message":"cannot stop container"}`), nil
 		case request.Method == http.MethodDelete && path == "/containers/"+targetID:
+			if request.URL.Query().Get("force") == "" {
+				t.Fatal("failed stop did not use scoped force removal")
+			}
 			deleted = append(deleted, "container")
 			containerExists = false
 			return dockerResponse(204, ""), nil
@@ -186,6 +189,9 @@ func TestRemovalKeepsResourcesUsedByAnotherContainer(t *testing.T) {
 		t.Fatalf("shared resource was deleted: %v", deleted)
 	}
 	for _, item := range report.Items {
+		if item.Kind == "container" && (item.Status != "removed" || !strings.Contains(item.Reason, "force-removed")) {
+			t.Fatal("forced removal missing from report", item)
+		}
 		if item.Kind != "container" && (item.Status != "retained" || !strings.Contains(item.Reason, "other-app")) {
 			t.Errorf("shared %s was not explained: %+v", item.Kind, item)
 		}
